@@ -30,6 +30,28 @@ import type { AdaptationCommand, Difficulty, TelemetryFrame } from '../GameMode'
 export const DIRECTOR_COMMAND_EVENT = 'ai.director.command';
 /** Bus event carrying the latest aggregated TelemetryFrame (debug/HUD). */
 export const DIRECTOR_TELEMETRY_EVENT = 'ai.director.telemetry';
+/** Bus event carrying the latest dynamic pacing profile (accuracy + health scaling). */
+export const DIRECTOR_PACING_EVENT = 'ai.director.pacing';
+
+export type PacingTier = 'ease' | 'steady' | 'pressure' | 'overwhelm';
+
+/** Procedural pacing state derived from player accuracy, health, and momentum. */
+export interface DirectorPacingProfile {
+  /** Player hit/shot accuracy in [0, 1] (0.5 neutral when shotsFired < 5). */
+  accuracy: number;
+  /** Player health ratio in [0, 1]. */
+  healthRatio: number;
+  /** Overall Director intensity in [0.1, 1.0]. */
+  intensity: number;
+  /** Aggression multiplier for squad tactics (0.68..1.4). */
+  aggressionMultiplier: number;
+  /** Spawn/reinforcement pacing multiplier (0.6..1.5). */
+  spawnRateMultiplier: number;
+  /** Cooldown scale applied to pressure/spawn rules (1 / spawnRateMultiplier). */
+  cooldownScale: number;
+  /** Qualitative pacing tier. */
+  tier: PacingTier;
+}
 
 /** Extra context passed to rules alongside the telemetry frame. */
 export interface DirectorRuleContext {
@@ -65,6 +87,8 @@ export interface DirectorOptions {
   maxSpawnedEnemies?: number;
   /** Difficulty ceiling for the current biome (R28.7). */
   difficultyCeiling?: Difficulty;
+  /** Enable accuracy + health dynamic pacing rules (default true). */
+  enableDynamicPacing?: boolean;
 }
 
 const DEFAULT_MAX_SPAWNED = 8;
@@ -73,6 +97,19 @@ const LOW_HEALTH_RATIO = 0.25;
 const LOW_HEALTH_SECONDS = 8;
 const KILL_STREAK_RAMP = 8;
 const KILL_STREAK_SPAWN = 5;
+const ACCURACY_MIN_SHOTS = 8;
+
+function clamp01(v: number): number {
+  return Math.min(1, Math.max(0, v));
+}
+
+export function computeAccuracy(frame: TelemetryFrame): number {
+  return frame.shotsFired >= 5 ? clamp01(frame.shotsHit / frame.shotsFired) : 0.5;
+}
+
+export function computeHealthRatio(frame: TelemetryFrame): number {
+  return frame.maxHealth > 0 ? clamp01(frame.health / frame.maxHealth) : 1;
+}
 
 /**
  * Baseline rules (R28.4-28.6) plus one spawn rule so spawn_enemies has a
@@ -112,6 +149,46 @@ export const DEFAULT_DIRECTOR_RULES: readonly DirectorRule[] = [
 ];
 
 /**
+ * Dynamic pacing rules driven by player shot accuracy and health ratio.
+ */
+export const PACING_DIRECTOR_RULES: readonly DirectorRule[] = [
+  {
+    id: 'high-accuracy-pressure',
+    cooldown: 25,
+    probability: 0.85,
+    condition: (f, ctx) => {
+      if (f.shotsFired < ACCURACY_MIN_SHOTS || ctx.spawnedEnemies >= ctx.maxSpawnedEnemies) return false;
+      const acc = computeAccuracy(f);
+      const hp = computeHealthRatio(f);
+      return acc >= 0.65 && hp >= 0.65;
+    },
+    make: (f) => {
+      const acc = computeAccuracy(f);
+      const hp = computeHealthRatio(f);
+      const urgency = clamp01(0.55 + acc * 0.25 + hp * 0.2);
+      return {
+        kind: 'spawn_enemies',
+        count: 2,
+        classes: ['scout', 'sniper'] as EnemyClassId[],
+        urgency,
+      };
+    },
+  },
+  {
+    id: 'low-accuracy-relief',
+    cooldown: 30,
+    probability: 0.85,
+    condition: (f, ctx) => {
+      if (f.shotsFired < ACCURACY_MIN_SHOTS || ctx.difficulty === 'easy') return false;
+      const acc = computeAccuracy(f);
+      const hp = computeHealthRatio(f);
+      return acc <= 0.25 && hp <= 0.45;
+    },
+    make: () => ({ kind: 'adjust_difficulty', difficulty: 'easy', ramp: 'ease' }),
+  },
+];
+
+/**
  * Watches gameplay events, aggregates telemetry at 1 Hz, and emits
  * AdaptationCommands through the rule table.
  */
@@ -123,8 +200,10 @@ export class DirectorAgent {
     random: () => number;
     maxSpawnedEnemies: number;
     difficultyCeiling: Difficulty;
+    enableDynamicPacing: boolean;
   };
   private readonly rules: readonly DirectorRule[];
+  private readonly pacingRules: readonly DirectorRule[];
   /** rule id → last fired timestamp (ms). */
   private readonly firedAt = new Map<string, number>();
   private readonly disposers: (() => void)[] = [];
@@ -147,6 +226,7 @@ export class DirectorAgent {
   private spawnedEnemies = 0;
   private accumulator = 0;
   private lastFrame: TelemetryFrame | null = null;
+  private lastPacing: DirectorPacingProfile | null = null;
 
   constructor(bus: EventBus, options: DirectorOptions) {
     this.bus = bus;
@@ -156,14 +236,48 @@ export class DirectorAgent {
       random: options.random ?? (() => Math.random()),
       maxSpawnedEnemies: options.maxSpawnedEnemies ?? DEFAULT_MAX_SPAWNED,
       difficultyCeiling: options.difficultyCeiling ?? 'hard',
+      enableDynamicPacing: options.enableDynamicPacing ?? true,
     };
     this.rules = DEFAULT_DIRECTOR_RULES;
+    this.pacingRules = this.options.enableDynamicPacing ? PACING_DIRECTOR_RULES : [];
     this.subscribe();
   }
 
   /** Current accumulated telemetry (last aggregated frame, or defaults). */
   getTelemetry(): TelemetryFrame {
     return this.lastFrame ?? this.buildFrame();
+  }
+
+  /** Latest dynamic pacing profile (computed from current telemetry if not yet ticked). */
+  getPacingProfile(): DirectorPacingProfile {
+    return this.lastPacing ?? this.computePacing(this.getTelemetry());
+  }
+
+  /** Compute procedural pacing scalars from a telemetry frame's accuracy, health, and streak. */
+  computePacing(frame: TelemetryFrame): DirectorPacingProfile {
+    const accuracy = computeAccuracy(frame);
+    const healthRatio = computeHealthRatio(frame);
+    const streakFactor = clamp01(frame.killStreak / KILL_STREAK_RAMP);
+    const intensity = Math.min(
+      1,
+      Math.max(0.1, 0.45 * healthRatio + 0.4 * accuracy + 0.15 * streakFactor)
+    );
+    const aggressionMultiplier = 0.6 + intensity * 0.8;
+    const spawnRateMultiplier = 0.5 + intensity * 1.0;
+    const cooldownScale = 1 / spawnRateMultiplier;
+    let tier: PacingTier = 'ease';
+    if (intensity >= 0.8) tier = 'overwhelm';
+    else if (intensity >= 0.58) tier = 'pressure';
+    else if (intensity >= 0.35) tier = 'steady';
+    return {
+      accuracy,
+      healthRatio,
+      intensity,
+      aggressionMultiplier,
+      spawnRateMultiplier,
+      cooldownScale,
+      tier,
+    };
   }
 
   /** Reset per-session state (new world / new round). */
@@ -186,6 +300,7 @@ export class DirectorAgent {
     this.accumulator = 0;
     this.firedAt.clear();
     this.lastFrame = null;
+    this.lastPacing = null;
   }
 
   /**
@@ -215,6 +330,8 @@ export class DirectorAgent {
     else this.lowHealthSeconds = 0;
 
     const frame = this.buildFrame(now, moving, firing);
+    const pacing = this.computePacing(frame);
+    this.lastPacing = pacing;
     const commands = this.evaluate(frame);
 
     for (const cmd of commands) {
@@ -223,6 +340,7 @@ export class DirectorAgent {
     }
     this.lastFrame = frame;
     this.bus.emit(DIRECTOR_TELEMETRY_EVENT, frame);
+    this.bus.emit(DIRECTOR_PACING_EVENT, pacing);
   }
 
   /**
@@ -233,6 +351,7 @@ export class DirectorAgent {
    */
   evaluate(frame: TelemetryFrame): AdaptationCommand[] {
     const now = this.options.now();
+    const pacing = this.computePacing(frame);
     const ctx: DirectorRuleContext = {
       difficulty: this.options.getDifficulty(),
       difficultyCeiling: this.options.difficultyCeiling,
@@ -240,9 +359,14 @@ export class DirectorAgent {
       maxSpawnedEnemies: this.options.maxSpawnedEnemies,
     };
     const commands: AdaptationCommand[] = [];
-    for (const rule of this.rules) {
+    const allRules = this.pacingRules.length > 0 ? [...this.rules, ...this.pacingRules] : this.rules;
+    for (const rule of allRules) {
       const last = this.firedAt.get(rule.id) ?? -Infinity;
-      if (now - last < rule.cooldown * 1000) continue;
+      const isScaledRule =
+        rule.id === 'domination-spawns' || this.pacingRules.includes(rule);
+      const effectiveCooldownMs =
+        rule.cooldown * 1000 * (isScaledRule ? pacing.cooldownScale : 1);
+      if (now - last < effectiveCooldownMs) continue;
       if (!rule.condition(frame, ctx)) continue;
       if (this.options.random() >= rule.probability) continue;
       this.firedAt.set(rule.id, now);
