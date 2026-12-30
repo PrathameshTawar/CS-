@@ -24,18 +24,20 @@
 import * as THREE from 'three';
 import { EventBus } from '../../engine/events/EventBus';
 import { Squad, SquadManager } from '../../ai/core/SquadManager';
-import { AIState } from '../../ai/core/EnemyController';
+import { AIState, EnemyController } from '../../ai/core/EnemyController';
+import { computeCoverFlankPath } from '../../ai/tactics/CoverTactics';
 import { GAME_EVENTS, SquadEvent } from '../../gameplay/core/GameTypes';
 import type { Difficulty } from '../GameMode';
 
 /** Tactical orders a squad commander can issue (R33.1). */
-export type SquadOrderType = 'flank' | 'retreat' | 'ambush' | 'hold' | 'search' | 'reinforce';
+export type SquadOrderType = 'flank' | 'retreat' | 'ambush' | 'hold' | 'search' | 'reinforce' | 'push';
 
 /** A single order decision, retained for tests/debug. */
 export interface SquadOrder {
   type: SquadOrderType;
   squadId: number;
   issuedAt: number;
+  utility?: 'smoke' | 'flash';
 }
 
 /**
@@ -57,6 +59,10 @@ export interface SquadCommanderTuning {
   reinforceChance: number;
   /** Seconds between reinforcement calls. */
   reinforceCooldown: number;
+  /** Chance a squad coordinates a flash/smoke push when advancing or pinned. */
+  pushChance: number;
+  /** Seconds between coordinated utility pushes per squad. */
+  pushCooldown: number;
 }
 
 /** Difficulty-scaled commander weights (defaults when getDifficulty is absent). */
@@ -70,6 +76,8 @@ export const SQUAD_COMMANDER_TUNING: Record<Difficulty, SquadCommanderTuning> = 
     searchChance: 0.8,
     reinforceChance: 0.4,
     reinforceCooldown: 25,
+    pushChance: 0.25,
+    pushCooldown: 22,
   },
   normal: {
     flankChance: 0.7,
@@ -79,6 +87,8 @@ export const SQUAD_COMMANDER_TUNING: Record<Difficulty, SquadCommanderTuning> = 
     searchChance: 0.9,
     reinforceChance: 0.6,
     reinforceCooldown: 15,
+    pushChance: 0.55,
+    pushCooldown: 15,
   },
   // Hard: aggressive — always flanks, fights on when wounded, calls backup fast.
   hard: {
@@ -89,6 +99,8 @@ export const SQUAD_COMMANDER_TUNING: Record<Difficulty, SquadCommanderTuning> = 
     searchChance: 0.7,
     reinforceChance: 0.9,
     reinforceCooldown: 10,
+    pushChance: 0.85,
+    pushCooldown: 10,
   },
 };
 
@@ -109,6 +121,15 @@ export interface SquadCommanderOptions {
    * loadouts). Partial — only listed fields are overridden.
    */
   tuning?: Partial<SquadCommanderTuning>;
+  /** Optional grenade thrower hook wired to GrenadeSystem.throwGrenade. */
+  onThrowGrenade?: (
+    type: 'smoke' | 'flash',
+    origin: THREE.Vector3,
+    aim: THREE.Vector3,
+    sourceId: number
+  ) => void;
+  /** Dynamic aggression scalar from DirectorAgent (default 1.0). */
+  getAggressionMultiplier?: () => number;
 }
 
 /** Member HP ratio below which a squad commander orders a fallback. */
@@ -127,6 +148,7 @@ const ORDER_MESSAGES: Record<SquadOrderType, string> = {
   hold: 'Hold the line!',
   search: 'Sweeping the area!',
   reinforce: 'Calling for reinforcements!',
+  push: 'Utility out — pushing up!',
 };
 
 export class SquadCommander {
@@ -136,11 +158,15 @@ export class SquadCommander {
   private readonly random: () => number;
   private readonly refreshInterval: number;
   private readonly getDifficulty: () => Difficulty;
+  private readonly getAggressionMultiplier: () => number;
+  private readonly onThrowGrenade?: SquadCommanderOptions['onThrowGrenade'];
   private readonly tuningOverride: Partial<SquadCommanderTuning>;
 
   private tickTimer = 0;
   private readonly lastOrderAt = new Map<number, number>();
   private readonly lastReinforceAt = new Map<number, number>();
+  private readonly lastPushAt = new Map<number, number>();
+  private readonly flankSideBySquad = new Map<number, 1 | -1>();
   private readonly orderHistory: SquadOrder[] = [];
 
   constructor(bus: EventBus, manager: SquadManager, options: SquadCommanderOptions = {}) {
@@ -150,6 +176,8 @@ export class SquadCommander {
     this.random = options.random ?? Math.random;
     this.refreshInterval = options.refreshInterval ?? 0.8;
     this.getDifficulty = options.getDifficulty ?? (() => 'normal');
+    this.getAggressionMultiplier = options.getAggressionMultiplier ?? (() => 1);
+    this.onThrowGrenade = options.onThrowGrenade;
     this.tuningOverride = options.tuning ?? {};
   }
 
@@ -158,9 +186,20 @@ export class SquadCommander {
     return this.orderHistory;
   }
 
-  /** Resolve the active tuning: difficulty preset merged with the override. */
+  /** Resolve the active tuning: difficulty preset scaled by Director aggression, merged with override. */
   currentTuning(): SquadCommanderTuning {
-    return { ...SQUAD_COMMANDER_TUNING[this.getDifficulty()], ...this.tuningOverride };
+    const base = SQUAD_COMMANDER_TUNING[this.getDifficulty()];
+    const agg = Math.min(1.5, Math.max(0.5, this.getAggressionMultiplier()));
+    return {
+      ...base,
+      flankChance: Math.min(1, base.flankChance * agg),
+      ambushChance: Math.min(1, base.ambushChance * agg),
+      reinforceChance: Math.min(1, base.reinforceChance * agg),
+      pushChance: Math.min(1, base.pushChance * agg),
+      reinforceCooldown: base.reinforceCooldown / agg,
+      pushCooldown: base.pushCooldown / agg,
+      ...this.tuningOverride,
+    };
   }
 
   /**
@@ -229,17 +268,41 @@ export class SquadCommander {
       return;
     }
 
+    // Priority 3.5: Pinned down → coordinate smoke push or cover-to-cover flank.
+    const pinned = squad.isPinned();
+    const lastPush = this.lastPushAt.get(squad.id) ?? -Infinity;
+    if (inCombat && alive.length >= 2 && pinned) {
+      if (now - lastPush >= t.pushCooldown && this.roll(t.pushChance)) {
+        const issued = this.issuePush(squad, alive, playerPos, now, 'smoke');
+        if (issued) this.lastPushAt.set(squad.id, now);
+        return;
+      }
+      if (this.roll(t.flankChance)) {
+        this.issueCoverFlank(squad, alive, playerPos, now);
+        return;
+      }
+    }
+
     // Priority 4: flank when two or more are engaged (R33.1 'flank'). This is
     // the aggression dial — hard squads always flank, easy squads rarely do.
     if (inCombat && alive.length >= 2 && this.roll(t.flankChance)) {
-      this.issue(squad, 'flank', playerPos, now, () => {
-        const flanker = alive.find((m) => m.classDef.behavior === 'flanker') ?? alive[0];
-        flanker.role = 'flank';
-        const toPlayer = new THREE.Vector3().subVectors(playerPos, flanker.position).normalize();
-        flanker.coverTarget = playerPos
-          .clone()
-          .add(new THREE.Vector3(-toPlayer.z, 0, toPlayer.x).multiplyScalar(8));
-      });
+      this.issueCoverFlank(squad, alive, playerPos, now);
+      return;
+    }
+
+    // Priority 4.5: coordinated flash/smoke push during an ongoing firefight.
+    if (
+      inCombat &&
+      alive.length >= 2 &&
+      this.lastOrderAt.has(squad.id) &&
+      now - lastPush >= t.pushCooldown &&
+      this.roll(t.pushChance)
+    ) {
+      const avgDist =
+        alive.reduce((acc, m) => acc + m.position.distanceTo(playerPos), 0) / alive.length;
+      const utility: 'smoke' | 'flash' = avgDist <= 18 ? 'flash' : 'smoke';
+      const issued = this.issuePush(squad, alive, playerPos, now, utility);
+      if (issued) this.lastPushAt.set(squad.id, now);
       return;
     }
 
@@ -263,6 +326,85 @@ export class SquadCommander {
     }
   }
 
+  /** Assign a cover-to-cover flank path to the best flanker in the squad. */
+  private issueCoverFlank(
+    squad: Squad,
+    alive: EnemyController[],
+    playerPos: THREE.Vector3,
+    now: number
+  ): void {
+    const side = this.flankSideBySquad.get(squad.id) ?? 1;
+    this.flankSideBySquad.set(squad.id, side === 1 ? -1 : 1);
+
+    this.issue(squad, 'flank', playerPos, now, () => {
+      const sorted = [...alive].sort((a, b) => a.getSuppression() - b.getSuppression());
+      const flanker =
+        sorted.find((m) => m.classDef.behavior === 'flanker' && !m.isPinned()) ??
+        alive.find((m) => m.classDef.behavior === 'flanker') ??
+        sorted[0];
+      flanker.role = 'flank';
+      const path = computeCoverFlankPath(flanker.position, playerPos, flanker.getPhysics(), {
+        side,
+      });
+      flanker.setCoverPath(path);
+    });
+  }
+
+  /**
+   * Coordinate a squad-level flash or smoke push: one member throws utility
+   * while breachers advance/flank under cover.
+   */
+  private issuePush(
+    squad: Squad,
+    alive: EnemyController[],
+    playerPos: THREE.Vector3,
+    now: number,
+    utility: 'smoke' | 'flash'
+  ): boolean {
+    return this.issue(
+      squad,
+      'push',
+      playerPos,
+      now,
+      () => {
+        const thrower =
+          alive.find((m) => m.classDef.behavior === 'engineer' || m.role === 'support') ??
+          alive[0];
+        const origin = thrower.getEyePosition();
+        const throwTarget =
+          utility === 'smoke'
+            ? origin.clone().lerp(playerPos, 0.55)
+            : playerPos.clone();
+        const aim = throwTarget.clone().sub(origin);
+        if (aim.lengthSq() > 1e-4) {
+          aim.normalize();
+        } else {
+          aim.set(0, 0, 1);
+        }
+        this.onThrowGrenade?.(utility, origin, aim, thrower.id);
+
+        const side = this.flankSideBySquad.get(squad.id) ?? 1;
+        this.flankSideBySquad.set(squad.id, side === 1 ? -1 : 1);
+
+        for (let i = 0; i < alive.length; i++) {
+          const m = alive[i];
+          if (m === thrower) {
+            m.role = 'suppress';
+            continue;
+          }
+          m.role = 'flank';
+          const path = computeCoverFlankPath(m.position, playerPos, m.getPhysics(), {
+            side: i % 2 === 0 ? side : (side === 1 ? -1 : 1),
+            flankDistance: 5,
+          });
+          m.setCoverPath(path);
+          m.enterState(AIState.Combat);
+        }
+      },
+      utility
+    );
+  }
+
   /** Weighted roll: true when random() < clamped chance. */
   private roll(chance: number): boolean {
     return this.random() < Math.min(1, Math.max(0, chance));
@@ -278,7 +420,8 @@ export class SquadCommander {
     type: SquadOrderType,
     target: THREE.Vector3,
     now: number,
-    apply: () => void
+    apply: () => void,
+    utility?: 'smoke' | 'flash'
   ): boolean {
     // Per-squad order throttle: one order per squad per refresh window.
     const last = this.lastOrderAt.get(squad.id) ?? -Infinity;
@@ -286,13 +429,17 @@ export class SquadCommander {
     this.lastOrderAt.set(squad.id, now);
 
     apply();
-    this.orderHistory.push({ type, squadId: squad.id, issuedAt: now });
+    this.orderHistory.push({ type, squadId: squad.id, issuedAt: now, utility });
 
     const event: SquadEvent = {
       type,
       squadId: squad.id,
-      message: ORDER_MESSAGES[type],
+      message:
+        type === 'push' && utility
+          ? `${utility === 'smoke' ? 'Smoke' : 'Flash'} out — squad pushing!`
+          : ORDER_MESSAGES[type],
       position: { x: target.x, y: target.y, z: target.z },
+      ...(utility ? { utility } : {}),
     };
     this.bus.emit(GAME_EVENTS.SQUAD, event);
     return true;
@@ -302,6 +449,8 @@ export class SquadCommander {
     this.orderHistory.length = 0;
     this.lastOrderAt.clear();
     this.lastReinforceAt.clear();
+    this.lastPushAt.clear();
+    this.flankSideBySquad.clear();
     this.tickTimer = 0;
   }
 }
