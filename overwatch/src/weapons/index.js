@@ -23,6 +23,57 @@ import {
 
 const INSPECT_TIME = 1.7;
 
+const WEAPONS = {
+  rifle: {
+    label: 'RIFLE',
+    slot: 1,
+    fireInterval: FIRE_INTERVAL,
+    auto: true,
+    adsFov: 52,
+    recoilPitch: 0.0085,
+    recoilYaw: 0.0048,
+    recoilRoll: 0.004,
+    shake: 0.38,
+    fovPunch: 0.9,
+    vmKickX: 0.11,
+    vmKickZ: 0.016,
+    flashScale: 0.24,
+    flashIntensity: 70,
+  },
+  pistol: {
+    label: 'HEAVY PISTOL',
+    slot: 2,
+    fireInterval: 0.25,
+    auto: false,
+    adsFov: 58,
+    recoilPitch: 0.0145,
+    recoilYaw: 0.0055,
+    recoilRoll: 0.006,
+    shake: 0.45,
+    fovPunch: 0.75,
+    vmKickX: 0.16,
+    vmKickZ: 0.022,
+    flashScale: 0.22,
+    flashIntensity: 65,
+  },
+  sniper: {
+    label: 'SNIPER',
+    slot: 3,
+    fireInterval: 0.95,
+    auto: false,
+    adsFov: 26,
+    recoilPitch: 0.028,
+    recoilYaw: 0.0075,
+    recoilRoll: 0.01,
+    shake: 0.92,
+    fovPunch: 2.3,
+    vmKickX: 0.22,
+    vmKickZ: 0.032,
+    flashScale: 0.34,
+    flashIntensity: 110,
+  },
+};
+
 // viewmodel poses (view space: +X right, +Y up, -Z forward)
 const REST_POS = new THREE.Vector3(0.32, -0.28, -0.52);
 const ADS_POS = new THREE.Vector3(0, -0.175, -0.36);
@@ -42,6 +93,7 @@ export class WeaponSystem {
     this.rng = ctx.rng.fork(0x5a1f3);
     this._fireRng = this.rng.fork(0xf1e0);
 
+    this.weaponId = 'rifle';
     this.ammo = MAG_SIZE;
     this.reserve = RESERVE;
     this.reloading = false;
@@ -52,6 +104,13 @@ export class WeaponSystem {
     this._reloadT = 0;
     this._inspectT = -1;
     this._magOut = false;
+
+    this._onKeyDown = (e) => {
+      if (e.code === 'Digit1') this.setWeapon('rifle');
+      else if (e.code === 'Digit2') this.setWeapon('pistol');
+      else if (e.code === 'Digit3') this.setWeapon('sniper');
+    };
+    document.addEventListener('keydown', this._onKeyDown);
 
     // viewmodel springs (second-order damped springs for recoil)
     this._k = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0 };
@@ -123,8 +182,24 @@ export class WeaponSystem {
     // rear sight
     this._box(0.02, 0.035, 0.06, this._matDark, 0, 0.07, 0.05);
     // stock
-    this._box(0.06, 0.075, 0.2, this._matHandguard, 0, 0.0, 0.22);
-    this._box(0.055, 0.05, 0.08, this._matDark, 0, -0.01, 0.32);
+    this._stockGroup = new THREE.Group();
+    const s1 = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.075, 0.2), this._matHandguard);
+    s1.position.set(0, 0.0, 0.22);
+    const s2 = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.05, 0.08), this._matDark);
+    s2.position.set(0, -0.01, 0.32);
+    this._stockGroup.add(s1, s2);
+    g.add(this._stockGroup);
+    // sniper scope attachment (shown when sniper is selected)
+    this._scopeGroup = new THREE.Group();
+    const scopeTube = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.22, 12), this._matDark);
+    scopeTube.rotation.x = Math.PI / 2;
+    scopeTube.position.set(0, 0.085, -0.02);
+    const scopeBell = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.019, 0.05, 12), this._matDark);
+    scopeBell.rotation.x = Math.PI / 2;
+    scopeBell.position.set(0, 0.085, -0.14);
+    this._scopeGroup.add(scopeTube, scopeBell);
+    this._scopeGroup.visible = false;
+    g.add(this._scopeGroup);
     // pistol grip (angled)
     const grip = this._box(0.045, 0.09, 0.05, this._matGrip, 0, -0.07, 0.08);
     grip.rotation.x = -0.28;
@@ -205,7 +280,10 @@ export class WeaponSystem {
     this._flash.scale.set(0.22, 0.22, 1);
     this._root.add(this._flash);
 
-    this._flashLight = new THREE.PointLight(0xffb060, 0, 6, 2);
+    const tod = this.ctx.config.timeOfDay;
+    const flashColor = tod === 'night' ? 0xff9a3c : tod === 'golden' ? 0xffbe6b : 0xffb060;
+    const flashRange = tod === 'night' ? 10 : 7;
+    this._flashLight = new THREE.PointLight(flashColor, 0, flashRange, 2);
     this._flashLight.position.set(0, 0.02, -0.55);
     this._root.add(this._flashLight);
   }
@@ -219,14 +297,31 @@ export class WeaponSystem {
       'text-shadow:0 1px 3px rgba(0,0,0,.9);pointer-events:none;' +
       'font-variant-numeric:tabular-nums;';
     el.innerHTML =
+      '<div id="w-name" style="color:#9aa4b2;font-size:11px;letter-spacing:1.5px;margin-bottom:2px;">RIFLE [1]</div>' +
       '<div id="w-ammo" style="font-size:34px;letter-spacing:1px;">30</div>' +
       '<div id="w-reserve" style="color:#9aa4b2;font-size:12px;">90</div>' +
       '<div id="w-reload" style="color:#ffb347;font-size:11px;letter-spacing:2px;opacity:0;height:14px;"></div>';
     document.body.appendChild(el);
     this._hud = el;
+    this._hudName = el.querySelector('#w-name');
     this._hudAmmo = el.querySelector('#w-ammo');
     this._hudReserve = el.querySelector('#w-reserve');
     this._hudReload = el.querySelector('#w-reload');
+  }
+
+  setWeapon(id) {
+    if (!WEAPONS[id] || this.weaponId === id) return;
+    this.weaponId = id;
+    this.reloading = false;
+    this._inspectT = -1;
+    this._fireCd = 0.12;
+    this._stockGroup.visible = id !== 'pistol';
+    this._scopeGroup.visible = id === 'sniper';
+    this._root.scale.set(
+      id === 'pistol' ? 0.78 : 1,
+      id === 'pistol' ? 0.84 : 1,
+      id === 'pistol' ? 0.62 : id === 'sniper' ? 1.18 : 1,
+    );
   }
 
   // ------------------------------------------------------------------
@@ -236,24 +331,32 @@ export class WeaponSystem {
   fire(origin, dir) {
     if (this.ammo <= 0 || this.reloading || this._inspectT >= 0) return;
     if (this._fireCd > 0) return;
-    this._fireCd = FIRE_INTERVAL;
+    const spec = WEAPONS[this.weaponId] || WEAPONS.rifle;
+    this._fireCd = spec.fireInterval;
     this.ammo--;
 
     // recoil: kick the viewmodel spring + push the camera
     const rng = this._fireRng;
-    this._k.vx += 0.09 + rng.nextFloat() * 0.03;
-    this._k.vy += (rng.nextFloat() - 0.5) * 0.02;
-    this._k.vz += 0.012 + rng.nextFloat() * 0.004;
-    this.player.applyRecoil(0.0045 + rng.nextFloat() * 0.0015, (rng.nextFloat() - 0.5) * 0.004);
-    this.player.addShake(0.28);
-    this.player.addFovPunch(0.5);
+    this._k.vx += spec.vmKickX + rng.nextFloat() * 0.035;
+    this._k.vy += (rng.nextFloat() - 0.5) * 0.024;
+    this._k.vz += spec.vmKickZ + rng.nextFloat() * 0.006;
+    const yawDir = (rng.nextFloat() - 0.5) * 2;
+    this.player.applyRecoil(
+      spec.recoilPitch + rng.nextFloat() * (spec.recoilPitch * 0.35),
+      yawDir * spec.recoilYaw,
+      yawDir * spec.recoilRoll,
+    );
+    this.player.addShake(spec.shake);
+    this.player.addFovPunch(spec.fovPunch);
 
-    // muzzle flash (seeded scale)
-    this._flashT = 0.05;
-    this._flash.material.opacity = 0.95;
-    const s = 0.18 + rng.nextFloat() * 0.12;
+    // muzzle flash (seeded scale, time-of-day aware intensity)
+    const tod = this.ctx.config.timeOfDay;
+    const todMult = tod === 'night' ? 1.85 : tod === 'golden' ? 1.15 : 1.0;
+    this._flashT = 0.055;
+    this._flash.material.opacity = 0.96;
+    const s = spec.flashScale * (0.85 + rng.nextFloat() * 0.35);
     this._flash.scale.set(s, s, 1);
-    this._flashLight.intensity = 60 + rng.nextFloat() * 40;
+    this._flashLight.intensity = (spec.flashIntensity + rng.nextFloat() * 40) * todMult;
 
     // ballistics: ray with drop, surface-tagged hits
     const hit = this._trace(origin, dir);
@@ -273,6 +376,8 @@ export class WeaponSystem {
     const up = this._up.set(0, 1, 0).applyQuaternion(this.ctx.camera.quaternion);
     const right = this._right.set(1, 0, 0).applyQuaternion(this.ctx.camera.quaternion);
     this.ctx.events.emit('weapon:shell', {
+      weapon: this.weaponId,
+      timeOfDay: tod,
       position: {
         x: origin.x + up.x * 0.02,
         y: origin.y + up.y * 0.02,
@@ -285,7 +390,8 @@ export class WeaponSystem {
       },
     });
     this.ctx.events.emit('weapon:fire', {
-      weapon: 'rifle',
+      weapon: this.weaponId,
+      timeOfDay: tod,
       origin: { x: origin.x, y: origin.y, z: origin.z },
       dir: { x: dir.x, y: dir.y, z: dir.z },
       seed: rng.nextUint32() >>> 0,
@@ -317,13 +423,15 @@ export class WeaponSystem {
     const p = this.player;
 
     // ADS: RMB (or when inspecting/reloading, force out)
+    const spec = WEAPONS[this.weaponId] || WEAPONS.rifle;
     this._adsTarget = inp.ads && !this.reloading && this._inspectT < 0 ? 1 : 0;
     this.ads += (this._adsTarget - this.ads) * Math.min(1, dt * 12);
-    p.setAds(this.ads);
+    p.setAds(this.ads, spec.adsFov);
 
-    // fire (auto); the dead and the frozen (online round start) don't shoot
+    // fire (auto for rifle, semi for pistol/sniper); the dead and frozen don't shoot
     this._fireCd -= dt;
-    if (inp.fire && !p.dead && !p.frozen && this.ammo > 0 && this._fireCd <= 0 && !this.reloading && this._inspectT < 0) {
+    const wantFire = spec.auto ? inp.fire : inp.firePressed();
+    if (wantFire && !p.dead && !p.frozen && this.ammo > 0 && this._fireCd <= 0 && !this.reloading && this._inspectT < 0) {
       const cam = ctx.camera;
       cam.getWorldDirection(this._dir);
       cam.getWorldPosition(this._origin);
@@ -497,6 +605,8 @@ export class WeaponSystem {
 
   _updateHud() {
     if (!this._hud) return;
+    const spec = WEAPONS[this.weaponId] || WEAPONS.rifle;
+    if (this._hudName) this._hudName.textContent = `${spec.label} [${spec.slot}]`;
     this._hudAmmo.textContent = String(this.ammo);
     this._hudReserve.textContent = String(this.reserve);
     const low = this.ammo <= 8;
@@ -515,6 +625,7 @@ export class WeaponSystem {
   }
 
   dispose() {
+    document.removeEventListener('keydown', this._onKeyDown);
     if (this._hud) this._hud.remove();
     if (this._mats) for (const m of this._mats) m.dispose();
     this.viewScene.remove(this._root);
