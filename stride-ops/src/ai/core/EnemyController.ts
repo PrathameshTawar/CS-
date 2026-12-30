@@ -20,6 +20,7 @@ import { PerceptionSystem } from '../perception/PerceptionSystem';
 import { AINavigator } from '../navigation/AINavigator';
 import { EnemyClassDef } from '../classes/EnemyClasses';
 import { NavGrid } from '../../gameplay/maps/NavGrid';
+import { findNearestCoverSpot } from '../tactics/CoverTactics';
 import { GAME_EVENTS, SoundEvent, DamageEvent, KillEvent } from '../../gameplay/core/GameTypes';
 
 export enum AIState {
@@ -69,6 +70,10 @@ export class EnemyController {
 
   /** Cover target set by the controller or squad manager. */
   coverTarget: THREE.Vector3 | null = null;
+  /** Cover-to-cover waypoint queue for tactical flanking. */
+  private coverPath: THREE.Vector3[] = [];
+  /** Suppression level in [0, 1]; >= 0.6 means pinned down. */
+  private suppression = 0;
 
   private readonly bus: EventBus;
   private readonly physics: PhysicsWorld;
@@ -173,6 +178,36 @@ export class EnemyController {
     return this.perception.getMemory();
   }
 
+  getPhysics(): PhysicsWorld {
+    return this.physics;
+  }
+
+  /** Current suppression level in [0, 1]. */
+  getSuppression(): number {
+    return this.suppression;
+  }
+
+  /** True when suppression is high enough to pin this enemy down. */
+  isPinned(): boolean {
+    return this.suppression >= 0.6;
+  }
+
+  /** Increase suppression (e.g. near-miss fire or incoming damage). */
+  addSuppression(amount: number): void {
+    if (!this.alive) return;
+    this.suppression = Math.min(1, Math.max(0, this.suppression + amount));
+  }
+
+  /** Assign a cover-to-cover waypoint path; first waypoint becomes coverTarget. */
+  setCoverPath(waypoints: THREE.Vector3[]): void {
+    this.coverPath = waypoints.map((w) => w.clone());
+    this.coverTarget = this.coverPath.shift() ?? null;
+  }
+
+  getCoverPath(): readonly THREE.Vector3[] {
+    return this.coverPath;
+  }
+
   /**
    * Wire an occlusion checker (e.g. smoke) into this enemy's sight.
    */
@@ -189,6 +224,9 @@ export class EnemyController {
   applyDamage(amount: number, sourceId: number, headshot: boolean = false): void {
     if (!this.alive) return;
     this.health -= amount;
+    if (this.health > 0) {
+      this.addSuppression(0.25);
+    }
     if (this.health <= 0) {
       this.health = 0;
       this.alive = false;
@@ -255,16 +293,25 @@ export class EnemyController {
   }
 
   /**
-   * Handle being shot at: chance to take cover.
+   * Handle being shot at: build suppression and seek nearby cover.
    */
   onShotAt(shotFrom: THREE.Vector3): void {
     if (!this.alive) return;
-    if (this.random() < this.classDef.ai.coverChance && this.state === AIState.Combat) {
-      // Move perpendicular to the threat
-      const dir = new THREE.Vector3().subVectors(this.position, shotFrom).normalize();
-      this.coverTarget = this.position.clone().add(
-        new THREE.Vector3(-dir.z, 0, dir.x).multiplyScalar(3)
-      );
+    this.addSuppression(0.35);
+    if (
+      (this.isPinned() || this.random() < this.classDef.ai.coverChance) &&
+      this.state === AIState.Combat
+    ) {
+      const cover = findNearestCoverSpot(this.position, shotFrom, this.physics);
+      if (cover) {
+        this.setCoverPath([cover]);
+      } else {
+        // Fallback: move perpendicular to the threat
+        const dir = new THREE.Vector3().subVectors(this.position, shotFrom).normalize();
+        this.coverTarget = this.position.clone().add(
+          new THREE.Vector3(-dir.z, 0, dir.x).multiplyScalar(3)
+        );
+      }
     }
   }
 
@@ -298,6 +345,7 @@ export class EnemyController {
     this.fireCooldown = Math.max(0, this.fireCooldown - deltaTime);
     this.healCooldown = Math.max(0, this.healCooldown - deltaTime);
     this.repositionTimer = Math.max(0, this.repositionTimer - deltaTime);
+    this.suppression = Math.max(0, this.suppression - 0.2 * deltaTime);
 
     // Perception: direct sight check
     const sight = this.perception.canSee(this.getEyePosition(), this.getFacing(), playerPos, time);
@@ -427,11 +475,11 @@ export class EnemyController {
       this.coverTarget = this.position.clone().add(offset);
     }
 
-    // Honor cover target if set (moved toward it, then cleared)
+    // Honor cover target if set (advance through coverPath waypoints)
     if (this.coverTarget) {
-      this.moveDirect(this.coverTarget, def.speed * 0.9);
+      this.moveDirect(this.coverTarget, def.speed * 0.95);
       if (this.position.distanceTo(this.coverTarget) < 1.5) {
-        this.coverTarget = null;
+        this.coverTarget = this.coverPath.shift() ?? null;
       }
       this.lookAt(playerPos);
       this.maybeFire(playerPos, dist);
@@ -551,9 +599,12 @@ export class EnemyController {
     const def = this.classDef;
     this.fireCooldown = 1 / def.fireRate;
 
+    // Pinned enemies suffer an accuracy penalty while suppressed
+    const effectiveAccuracy = this.isPinned() ? def.accuracy * 0.7 : def.accuracy;
+
     // Accuracy roll
     const roll = this.random();
-    if (roll < def.accuracy) {
+    if (roll < effectiveAccuracy) {
       const dmgEvent: DamageEvent = {
         target: 'player',
         targetId: -1,
@@ -561,7 +612,7 @@ export class EnemyController {
         sourceId: this.id,
         amount: def.damage,
         critical: false,
-        headshot: roll > def.accuracy * 0.9,
+        headshot: roll > effectiveAccuracy * 0.9,
         worldPosition: { x: playerPos.x, y: playerPos.y, z: playerPos.z },
         sourcePosition: { x: this.position.x, y: this.position.y, z: this.position.z },
       };
