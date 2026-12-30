@@ -11,7 +11,7 @@
 // pos + eye (see shared/movement.js).
 
 import * as THREE from 'three';
-import { createMoveState, stepMove, EYE_STAND, KILL_Y, SPRINT } from '../../shared/movement.js';
+import { createMoveState, fallDamage, settle, stepMove, EYE_STAND, KILL_Y, SPRINT } from '../../shared/movement.js';
 
 export class PlayerSystem {
   static id = 'player';
@@ -28,12 +28,12 @@ export class PlayerSystem {
     // movement state (vy, yaw, grounded, surface, crouching, sprinting, eye,
     // half) lives here; the accessors below keep the public fields working.
     this.move = createMoveState(this.pos, this.vel);
-    this._moveIn = { forward: 0, right: 0, jump: false, crouch: false, sprint: false, ads: 0 };
+    this._moveIn = { forward: 0, right: 0, jump: false, crouch: false, sprint: false, ads: 0, use: false };
     this._moveOut = { hasWish: false, landed: false, impact: 0 };
     this.pitch = 0;
     this.lean = 0;
     this.ads = 0; // 0..1, driven by weapons
-    this.adsFov = 52;
+    this.adsFov = 52; // the held weapon's aiming field of view
     this.lastAim = { dx: 0, dy: 0 };
     this._shake = 0;
     this._shakeTime = 0;
@@ -50,6 +50,10 @@ export class PlayerSystem {
     this._bobPhase = 0;
     this._stepAcc = 0;
     this._stateT = 0;
+    this._dip = 0; // camera dip after a landing (m), springs back
+    this._dipV = 0;
+    // (re)spawned high above the map: put down on the ground at the next step
+    this._settle = true;
 
     // scratch (reused; no per-frame allocation)
     this._e = new THREE.Euler();
@@ -102,6 +106,11 @@ export class PlayerSystem {
     mi.crouch = inp.isDown('crouch');
     mi.sprint = inp.isDown('sprint');
     mi.ads = this.ads;
+    mi.use = inp.isDown('interact'); // F: plant / defuse (Bomb Defusal)
+    if (this._settle) {
+      this._settle = false;
+      if (!this.serverAuthority) settle(this.move, this.physics); // online, the server spawns us
+    }
     const res = stepMove(this.move, mi, h, this.physics, this._moveOut);
     const hasWish = res.hasWish;
 
@@ -117,6 +126,18 @@ export class PlayerSystem {
     if (res.landed) {
       ctx.events.emit('player:land', { velocity: res.impact, surface: this.surface });
       this.addShake(Math.min(0.6, res.impact * 0.05));
+      // the knees give: the camera sinks and springs back
+      this._dipV = Math.max(this._dipV, Math.min(3, res.impact * 0.12));
+      // a hard landing hurts (online the server decides and tells us)
+      const damage = fallDamage(res.impact);
+      if (damage > 0 && !this.dead && !this.serverAuthority) {
+        this.health = Math.max(0, this.health - damage);
+        ctx.events.emit('damage:taken', { amount: damage, from: null, health: this.health });
+        if (this.health <= 0) {
+          this.dead = true;
+          ctx.events.emit('player:kill', { killer: null, victim: 'YOU', headshot: false, byMe: false, onMe: true, fall: true });
+        }
+      }
     }
 
     // footsteps (distance-based)
@@ -166,17 +187,19 @@ export class PlayerSystem {
         this.pos.copy(this._respawnAt);
         this.vel.set(0, 0, 0);
         this.vy = 0;
+        this._settle = true;
       }
       return;
     }
     const inp = ctx.input;
     // look
     const aim = inp.consumeAim();
-    const sens = ctx.config.mouseSensitivity;
+    // a scope (zoom past 40°) slows the mouse in step with the zoom
+    const sens = ctx.config.mouseSensitivity * (this.adsFov < 40 ? 1 - this.ads * (1 - this.adsFov / ctx.config.fov) : 1);
     this.lastAim.dx = aim.dx;
     this.lastAim.dy = aim.dy;
     this.yaw -= aim.dx * sens;
-    this.pitch -= aim.dy * sens;
+    this.pitch -= aim.dy * sens * (ctx.config.invertY ? -1 : 1);
     this.pitch = THREE.MathUtils.clamp(this.pitch, -1.5, 1.5);
 
     // lean (Q/E)
@@ -207,6 +230,10 @@ export class PlayerSystem {
     const cFov = 16;
     this._fovPunchVel += (-kFov * this._fovPunch - cFov * this._fovPunchVel) * dt;
     this._fovPunch += this._fovPunchVel * dt;
+    // landing dip: a stiff, damped spring pulled back to 0
+    this._dipV -= (this._dip * 140 + this._dipV * 18) * Math.min(dt, 0.05);
+    this._dip = Math.max(0, this._dip + this._dipV * Math.min(dt, 0.05));
+    if (this._dip === 0 && this._dipV < 0) this._dipV = 0;
 
     // head bob
     const hSpeed = Math.hypot(this.vel.x, this.vel.z);
@@ -239,14 +266,14 @@ export class PlayerSystem {
     this._right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
     this.camera.position.set(
       this.pos.x + this._right.x * this.lean * 0.11 + bobX,
-      this.pos.y + this.eye + bobY,
+      this.pos.y + this.eye + bobY - this._dip,
       this.pos.z + this._right.z * this.lean * 0.11,
     );
 
     // FOV: base + sprint kick + dynamic punch, minus ADS zoom (weapons drive ads)
     const base = ctx.config.fov;
-    const target = base + (this.sprinting ? 4 : 0) + this._fovPunch * 3.5 - this.ads * (base - this.adsFov);
-    const fov = this.camera.fov + (target - this.camera.fov) * Math.min(1, dt * 14);
+    const target = base + (this.sprinting ? 4 : 0) + this._fovPunch * 3 - this.ads * (base - this.adsFov);
+    const fov = this.camera.fov + (target - this.camera.fov) * Math.min(1, dt * 10);
     if (Math.abs(fov - this.camera.fov) > 0.01) {
       this.camera.fov = fov;
       this.camera.updateProjectionMatrix();
@@ -271,9 +298,10 @@ export class PlayerSystem {
     this._fovPunchVel += amount * 14;
   }
 
-  setAds(v, adsFov = 52) {
+  // `fov`: the held weapon's aiming field of view (shared/weapons.js)
+  setAds(v, fov = 52) {
     this.ads = v;
-    this.adsFov = adsFov;
+    this.adsFov = fov;
   }
 
   getEyeWorld(out) {

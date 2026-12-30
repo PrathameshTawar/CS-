@@ -6,20 +6,38 @@
 // angles (yaw/pitch) are the only client-owned state, as in every FPS.
 //
 //   client -> server
-//     { t: 'hello', v, name, room, mode? }      first message, once; mode
-//                                               ('teams' | 'dm') applies when
-//                                               the hello creates the room
+//     { t: 'hello', v, name, room, mode?, map?, private?, bots?, resume? }
+//                                               first message, once; mode
+//                                               ('bomb' | 'teams' | 'dm'),
+//                                               map and private (left out of
+//                                               GET /rooms) apply when the
+//                                               hello creates the room
+//                                               (bots: false, none);
+//                                               resume: a welcome's token,
+//                                               to come back as that player
+//                                               after a dropped connection
 //     { t: 'input', i: [[seq, f, r, flags, yaw, pitch], ...],
 //       f?: [[seq, ox, oy, oz, dx, dy, dz, viewTick], ...],   shots
-//       r?: [seq, ...] }                                      reload starts
+//       r?: [seq, ...],                                       reload starts
+//       w?: [[seq, slot], ...],                               weapon switches
+//       n?: [[seq, type, ox, oy, oz, dx, dy, dz, lob], ...] }  grenade throws
+//                                                (type: index in GRENADE_IDS,
+//                                                d: unit aim, lob: 0 | 1)
+//     { t: 'buy', w }                           buy weapon or gear id w (shared/weapons.js)
+//     { t: 'sell', w }                          sell back weapon id w
 //     { t: 'ping', c }                          c: client clock (ms)
 //   server -> client
-//     { t: 'welcome', id, seed, room, tick }
+//     { t: 'welcome', id, name, token, seed, room, tick, resumed? }
+//                                               name: what others see us as
+//                                               (shared/names.js)
+//                                               token: for a later resume
+//                                               (kept 30 s after a drop)
 //     { t: 'snap', tick, ack, you, me, players, ev }
 //     { t: 'pong', c }
-//     { t: 'error', code, message }             then the socket closes
+//     { t: 'error', code, message }             then the socket closes (code
+//                                               'afk': idle too long)
 //
-// Shots and reloads carry the seq of the input step they happen BEFORE, so
+// Shots, reloads and switches carry the seq of the input step they happen BEFORE, so
 // the server resolves them against exactly the state the client fired from.
 // `viewTick` is the server tick the shooter was looking at (remote players
 // are drawn in the past); the server rewinds targets to it (lag
@@ -28,13 +46,20 @@
 // Snapshot: `ack` is the last input seq applied. `you` is the recipient's full
 // movement state (see packState) so the client can rewind to it and replay
 // unacknowledged inputs; `me` is [hp, dead, ammo, reserve, kills, deaths,
-// spawns, team]. `players` holds every OTHER player as
-// [id, x, y, z, yaw, pitch, flags, name, kills, deaths, team]. `game` is
-// [phase, phaseEndsTick, round, scoreAlpha, scoreBravo, lastRoundWinner,
-// roundsToWin, deathmatch]. `ev` lists events since the recipient's last
-// snapshot (EV_* below).
+// spawns, team, money, slot, primary, secondary, buy, armor, helmet, kit,
+// useKind, useProgress] where ammo/reserve are the held weapon's,
+// primary/secondary are [weaponId, ammo, reserve] (primary null when empty),
+// buy is BUY_* flags, useKind is USE_* (planting or defusing right now),
+// useProgress 0..1 and nades [he, flash, smoke] grenades carried. `players` holds every
+// OTHER player as [id, x, y, z, yaw, pitch, flags, name, kills, deaths,
+// team, heldWeaponId]. `game` is [phase, phaseEndsTick, round, scoreAlpha,
+// scoreBravo, lastRoundWinner, roundsToWin, deathmatch, buyUntilTick,
+// attackingTeam, bomb, mode] where bomb is [state (shared/bomb.js BOMB_*),
+// x, y, z, site, carrierId] or null outside Bomb Defusal (only attackers
+// are told where a carried bomb is, and by whom). `ev` lists events since
+// the recipient's last snapshot (EV_* below).
 
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 7;
 export const TICK_RATE = 120; // server steps per second; equals the client's FIXED_STEP
 export const SNAPSHOT_EVERY = 6; // ticks between snapshots (20 Hz)
 export const INPUT_SEND_EVERY = 4; // client fixed steps per input batch (30 Hz)
@@ -49,6 +74,7 @@ export const IN_JUMP = 1;
 export const IN_CROUCH = 2;
 export const IN_SPRINT = 4;
 export const IN_ADS = 8;
+export const IN_USE = 16; // plant / defuse (held)
 
 // player flags in snapshots
 export const PL_CROUCH = 1;
@@ -56,16 +82,44 @@ export const PL_GROUNDED = 2;
 export const PL_DEAD = 4;
 
 // combat events in snapshots
-export const EV_SHOT = 1; // [EV_SHOT, shooterId, ox, oy, oz, ex, ey, ez]
-export const EV_HIT = 2; // [EV_HIT, shooterId, targetId, damage, headshot, x, y, z]
-export const EV_KILL = 3; // [EV_KILL, killerId (0: fell off the map), victimId, headshot]
+export const EV_SHOT = 1; // [EV_SHOT, shooterId, ox, oy, oz, ex, ey, ez, weaponIndex]
+export const EV_HIT = 2; // [EV_HIT, shooterId (0: the world, a hard landing), targetId, damage, headshot, x, y, z]
+export const EV_KILL = 3; // [EV_KILL, killerId (0: the world), victimId, headshot, weaponIndex (-1: fell off the map, KILL_BY_*: the bomb, an HE, a landing)]
 export const EV_SPAWN = 4; // [EV_SPAWN, playerId]
 export const EV_ROUND_END = 5; // [EV_ROUND_END, round, winnerTeam (-1 draw), reason]
 export const EV_MATCH_END = 6; // [EV_MATCH_END, winnerTeam]
+export const EV_BOMB = 7; // [EV_BOMB, BOMBEV_*, playerId (0: none), site]
+export const EV_HALFTIME = 8; // [EV_HALFTIME, attackingTeam]: teams switch sides
+// a grenade left someone's hand at server tick `tick`; everyone simulates
+// the same flight (shared/grenades.js) from origin o with velocity v. Its
+// first step is taken in `tick` itself: at tick T it has made T - tick + 1.
+export const EV_NADE = 9; // [EV_NADE, nadeId, ownerId, type, ox, oy, oz, vx, vy, vz, tick, throwSeq]
+export const EV_NADE_POP = 10; // [EV_NADE_POP, nadeId, type, x, y, z, ownerId]: it went off here
+
+export const KILL_BY_BOMB = -2;
+export const KILL_BY_HE = -3;
+export const KILL_BY_FALL = -4; // a landing too hard (-1 is off the map)
+export const BOMBEV_PLANTED = 1;
+export const BOMBEV_DEFUSED = 2;
+export const BOMBEV_EXPLODED = 3;
+export const BOMBEV_DROPPED = 4;
+export const BOMBEV_PICKED = 5;
+
+// what a player is doing with the use key (snapshot `me`)
+export const USE_NONE = 0;
+export const USE_PLANT = 1;
+export const USE_DEFUSE = 2;
+
+// snapshot `me` buy flags
+export const BUY_OPEN = 1; // you can buy now (alive, buy time, in the buy zone)
+export const BUY_FREE = 2; // purchases cost nothing (warmup, deathmatch)
+export const BUY_SELL_PRIMARY = 4; // your primary was bought this round: it can be sold back
+export const BUY_SELL_SECONDARY = 8;
 
 // game modes (chosen by the hello that creates a room)
 export const MODE_TEAMS = 'teams';
 export const MODE_DM = 'dm';
+export const MODE_BOMB = 'bomb'; // Bomb Defusal (team rounds on a map with bomb sites)
 
 // teams (deathmatch players have team -1)
 export const TEAM_NAMES = ['ALPHA', 'BRAVO'];
@@ -81,6 +135,8 @@ export const PHASE_MATCH_END = 4; // match over, scoreboard up, frozen
 export const END_ELIMINATION = 0;
 export const END_TIME = 1;
 export const END_FORFEIT = 2; // a team emptied out
+export const END_BOMB = 3; // the bomb exploded
+export const END_DEFUSED = 4;
 
 export function encode(msg) {
   return JSON.stringify(msg);
@@ -110,7 +166,7 @@ export function readInput(raw) {
   const [seq, f, r, flags, yaw, pitch] = raw;
   if (!Number.isInteger(seq) || seq < 0) return null;
   if (!isAxis(f) || !isAxis(r)) return null;
-  if (!Number.isInteger(flags) || flags < 0 || flags > 15) return null;
+  if (!Number.isInteger(flags) || flags < 0 || flags > 31) return null;
   if (!isAngle(yaw) || !isAngle(pitch)) return null;
   return {
     seq,
@@ -120,6 +176,7 @@ export function readInput(raw) {
     crouch: (flags & IN_CROUCH) !== 0,
     sprint: (flags & IN_SPRINT) !== 0,
     ads: flags & IN_ADS ? 1 : 0,
+    use: (flags & IN_USE) !== 0,
     yaw,
     pitch: Math.max(-1.5, Math.min(1.5, pitch)),
   };
@@ -140,6 +197,29 @@ export function readShot(raw) {
   return { seq, origin: { x: ox, y: oy, z: oz }, dir: { x: dx / len, y: dy / len, z: dz / len }, viewTick };
 }
 
+// Validates one wire weapon switch [seq, slot]; returns { seq, slot } or null.
+export function readSwitch(raw) {
+  if (!Array.isArray(raw) || raw.length !== 2) return null;
+  const [seq, slot] = raw;
+  if (!Number.isInteger(seq) || seq < 0 || (slot !== 0 && slot !== 1)) return null;
+  return { seq, slot };
+}
+
+// Validates one wire grenade throw; returns { seq, type, origin, dir, lob } or null.
+export function readThrow(raw) {
+  if (!Array.isArray(raw) || raw.length !== 9) return null;
+  const [seq, type, ox, oy, oz, dx, dy, dz, lob] = raw;
+  if (!Number.isInteger(seq) || seq < 0 || !Number.isInteger(type) || type < 0 || type > 2) return null;
+  if (![ox, oy, oz, dx, dy, dz].every(isCoord) || (lob !== 0 && lob !== 1)) return null;
+  const len = Math.hypot(dx, dy, dz);
+  if (len < 0.9 || len > 1.1) return null;
+  return { seq, type, origin: { x: ox, y: oy, z: oz }, dir: { x: dx / len, y: dy / len, z: dz / len }, lob: lob === 1 };
+}
+
+export function writeThrow(seq, type, origin, dir, lob) {
+  return [seq, type, origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, lob ? 1 : 0];
+}
+
 export function writeShot(seq, origin, dir, viewTick) {
   return [seq, origin.x, origin.y, origin.z, dir.x, dir.y, dir.z, Math.round(viewTick * 100) / 100];
 }
@@ -149,7 +229,8 @@ export function writeInput(seq, input, yaw, pitch) {
     (input.jump ? IN_JUMP : 0) |
     (input.crouch ? IN_CROUCH : 0) |
     (input.sprint ? IN_SPRINT : 0) |
-    (input.ads >= 0.3 ? IN_ADS : 0);
+    (input.ads >= 0.3 ? IN_ADS : 0) |
+    (input.use ? IN_USE : 0);
   return [seq, input.forward, input.right, flags, yaw, pitch];
 }
 

@@ -9,6 +9,17 @@
 //      "Would you like to close the game menu?"
 //    - Options: "Resume Game" (closes menu, re-locks pointer) and "Exit Match" (quits to Start Menu).
 
+import { defaultServerUrl } from '../core/config.js';
+import { SettingsPanel } from './settings.js';
+import { controlsSeen, showControls } from './controls.js';
+import { gameInfo, reportErrors, sendReport } from './feedback.js';
+import { inviteUrl, pickQuickPlay, readInvite, roomCode, roomsUrl } from '../../shared/lobby.js';
+
+const MODE_LABELS = { bomb: 'BOMB DEFUSAL', teams: 'TEAM ROUNDS', dm: 'DEATHMATCH' };
+const ROOMS_POLL_MS = 4000;
+
+const DEFAULT_SERVER = defaultServerUrl(location, import.meta.env?.VITE_SERVER_URL);
+
 export class MenuManager {
   constructor(ctx) {
     this.ctx = ctx;
@@ -18,14 +29,24 @@ export class MenuManager {
     this._pauseEl = null;
     this._subs = [];
 
-    // Load saved preferences from localStorage
+    // Load saved preferences. Storage can be unavailable (private windows,
+    // blocked site data) and then throws: fall back to defaults rather than
+    // failing the whole boot.
+    const saved = (key) => {
+      try {
+        return localStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    };
     this.prefs = {
-      server: localStorage.getItem('ow_server') || 'ws://localhost:8787',
-      name: localStorage.getItem('ow_name') || 'player',
-      map: localStorage.getItem('ow_map') || (ctx.config.map || 'arena'),
-      mode: localStorage.getItem('ow_mode') || 'teams',
-      room: localStorage.getItem('ow_room') || 'public',
-      time: localStorage.getItem('ow_time') || (ctx.config.timeOfDay || 'golden'),
+      server: saved('ow_server') || DEFAULT_SERVER,
+      name: saved('ow_name') || 'player',
+      map: saved('ow_map') || (ctx.config.map || 'arena'),
+      mode: saved('ow_mode') || 'bomb',
+      room: saved('ow_room') || 'public',
+      time: saved('ow_time') || (ctx.config.timeOfDay || 'golden'),
+      bots: saved('ow_bots') !== '0', // matches you start fill empty seats with bots
     };
   }
 
@@ -37,6 +58,7 @@ export class MenuManager {
       localStorage.setItem('ow_mode', this.prefs.mode);
       localStorage.setItem('ow_room', this.prefs.room);
       localStorage.setItem('ow_time', this.prefs.time);
+      localStorage.setItem('ow_bots', this.prefs.bots ? '1' : '0');
     } catch {
       // localStorage may be disabled
     }
@@ -45,17 +67,26 @@ export class MenuManager {
   init() {
     if (this.ctx.config.shot) return; // never render in headless screenshot capture
 
+    this._rooms = []; // the last room list (GET /rooms)
     this._injectStyles();
     this._buildPauseModal();
     this._buildStartMenu();
+    this.settings = new SettingsPanel(this.ctx);
     this._wireEvents();
+    // page errors report themselves to the server the game talks to
+    this._offErrors = reportErrors(this.ctx, () => this._feedbackServer());
 
     const url = new URL(location.href);
     const hasExplicitPlay = url.searchParams.has('play') || url.searchParams.has('server');
+    // the first game ever: the controls before anything else
+    if (hasExplicitPlay && !controlsSeen()) this.showControls(true);
 
     // If root address with no parameters, present Start Menu
     if (!hasExplicitPlay) {
       this.showStartMenu();
+      // an invite link (?join=CODE): straight to multiplayer with that room
+      const invite = readInvite(location.href);
+      if (invite) this._showInvite(invite);
     }
   }
 
@@ -86,6 +117,8 @@ export class MenuManager {
       .ow-menu-container {
         width: 680px;
         max-width: 92vw;
+        max-height: 96vh;
+        overflow-y: auto;
         background: rgba(18, 25, 40, 0.88);
         border: 1px solid rgba(80, 140, 255, 0.35);
         border-radius: 8px;
@@ -352,6 +385,7 @@ export class MenuManager {
         <div class="ow-tabs">
           <button class="ow-tab-btn active" id="tab-sp-btn">Single Player</button>
           <button class="ow-tab-btn" id="tab-mp-btn">Multiplayer</button>
+          <button class="ow-tab-btn" id="tab-settings-btn">⚙ Settings</button>
         </div>
 
         <!-- Single Player Panel -->
@@ -388,6 +422,21 @@ export class MenuManager {
 
         <!-- Multiplayer Panel -->
         <div class="ow-menu-body" id="tab-mp-panel" style="display:none;">
+          <div id="mp-invite" style="display:none;margin-bottom:14px;padding:10px 12px;border-radius:6px;background:rgba(59,130,246,.15);border:1px solid rgba(96,165,250,.45);color:#dbeafe;font-size:13px;"></div>
+
+          <div class="ow-field-group">
+            <label class="ow-field-label" style="display:flex;justify-content:space-between">Live rooms <span id="mp-rooms-status" style="text-transform:none;letter-spacing:0;color:#7089a8"></span></label>
+            <div id="mp-rooms" style="max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;"></div>
+            <div style="display:flex;gap:10px;margin-top:10px;">
+              <button class="ow-secondary-btn" id="mp-quick-btn" style="margin:0;flex:1;">⚡ QUICK PLAY</button>
+              <button class="ow-secondary-btn" id="mp-private-btn" style="margin:0;flex:1;">🔒 CREATE PRIVATE MATCH</button>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12px;color:#a9bad0;cursor:pointer;">
+              <input type="checkbox" id="mp-bots" ${this.prefs.bots ? 'checked' : ''} />
+              Fill empty seats with bots <span style="color:#7089a8">(matches you start; people take their place as they join)</span>
+            </label>
+          </div>
+
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px;">
             <div class="ow-field-group" style="margin:0;">
               <label class="ow-field-label">Player Name</label>
@@ -409,24 +458,28 @@ export class MenuManager {
 
           <div class="ow-field-group">
             <label class="ow-field-label">Game Mode & Map</label>
-            <div class="ow-card-selector">
-              <div class="ow-select-card ${this.prefs.mode === 'teams' ? 'active' : ''}" id="mp-mode-teams">
+            <div class="ow-card-selector" style="grid-template-columns:repeat(3,1fr)">
+              <div class="ow-select-card ${this.prefs.mode === 'bomb' ? 'active' : ''}" id="mp-mode-bomb" data-mode="bomb">
+                <div class="ow-card-title">BOMB DEFUSAL</div>
+                <div class="ow-card-desc">Attack: plant the bomb on site A or B. Defend: stop or defuse it. Arena.</div>
+              </div>
+              <div class="ow-select-card ${this.prefs.mode === 'teams' ? 'active' : ''}" id="mp-mode-teams" data-mode="teams">
                 <div class="ow-card-title">TEAM ROUNDS</div>
                 <div class="ow-card-desc">ALPHA vs BRAVO elimination rounds on the 3-Lane Arena.</div>
               </div>
-              <div class="ow-select-card ${this.prefs.mode === 'dm' ? 'active' : ''}" id="mp-mode-dm">
+              <div class="ow-select-card ${this.prefs.mode === 'dm' ? 'active' : ''}" id="mp-mode-dm" data-mode="dm">
                 <div class="ow-card-title">DEATHMATCH</div>
                 <div class="ow-card-desc">Free-for-all respawn combat on Plaza or Arena.</div>
               </div>
             </div>
           </div>
 
-          <button class="ow-primary-btn" id="mp-join-btn">CONNECT & JOIN MATCH</button>
+          <button class="ow-primary-btn" id="mp-join-btn">CONNECT & JOIN ROOM</button>
         </div>
 
         <div class="ow-menu-footer">
-          <div>WASD Move · Shift Sprint · Space Jump · R Reload · Q/E Lean · X Inspect</div>
-          <div>ESC Menu</div>
+          <div>WASD Move · Shift Sprint · Space Jump · C Crouch · R Reload · 1/2 Switch · B Buy · F Plant/Defuse · Q/E Lean</div>
+          <div><a href="#" id="menu-controls-link" style="color:#60a5fa">All controls</a> · ESC Menu</div>
         </div>
       </div>
     `;
@@ -447,6 +500,27 @@ export class MenuManager {
         <div style="display:flex;gap:12px;margin-top:20px;">
           <button class="ow-primary-btn" id="pause-resume-btn" style="flex:1;margin:0;">RESUME GAME</button>
           <button class="ow-secondary-btn" id="pause-exit-btn" style="flex:1;margin:0;background:rgba(239,68,68,0.18);border-color:rgba(239,68,68,0.4);color:#fca5a5;">EXIT MATCH</button>
+        </div>
+        <div style="display:flex;gap:12px;margin-top:12px;">
+          <button class="ow-secondary-btn" id="pause-settings-btn" style="flex:1;margin:0;">⚙ SETTINGS</button>
+          <button class="ow-secondary-btn" id="pause-controls-btn" style="flex:1;margin:0;">🎮 CONTROLS</button>
+          <button class="ow-secondary-btn" id="pause-feedback-btn" style="flex:1;margin:0;">💬 FEEDBACK</button>
+        </div>
+        <div id="pause-feedback" style="display:none;margin-top:16px;text-align:left;">
+          <label class="ow-field-label">Tell us what broke, or what would make the game better</label>
+          <textarea id="pause-feedback-text" class="ow-input-text" maxlength="1000" rows="4" style="width:100%;box-sizing:border-box;resize:vertical;font:13px/1.4 inherit;"
+            placeholder="e.g. I got stuck on the crate in mid; the sniper feels too strong..."></textarea>
+          <div style="display:flex;gap:8px;align-items:center;margin-top:8px;">
+            <button class="ow-primary-btn" id="pause-feedback-send" style="margin:0;width:auto;padding:10px 22px;">SEND</button>
+            <span id="pause-feedback-status" style="font-size:12px;color:#7089a8;">Sent with your map, mode, ping, fps and browser, to help fix it.</span>
+          </div>
+        </div>
+        <div id="pause-invite" style="display:none;margin-top:18px;text-align:left;">
+          <label class="ow-field-label">Invite friends to this room</label>
+          <div style="display:flex;gap:8px;">
+            <input type="text" readonly class="ow-input-text" id="pause-invite-link" style="flex:1;font-size:12px;" />
+            <button class="ow-secondary-btn" id="pause-invite-copy" style="margin:0;width:auto;padding:0 16px;">COPY</button>
+          </div>
         </div>
       </div>
     `;
@@ -469,11 +543,51 @@ export class MenuManager {
       panelMp.style.display = 'none';
     });
 
-    tabMpBtn.addEventListener('click', () => {
+    tabMpBtn.addEventListener('click', () => this._showMultiplayerTab());
+    this._showMultiplayerTab = () => {
       tabMpBtn.classList.add('active');
       tabSpBtn.classList.remove('active');
       panelSp.style.display = 'none';
       panelMp.style.display = 'block';
+      this._pollRooms();
+    };
+
+    // live rooms, Quick Play, private matches
+    this._el.querySelector('#mp-quick-btn').addEventListener('click', () => this._quickPlay());
+    this._el.querySelector('#mp-bots').addEventListener('change', (e) => {
+      this.prefs.bots = e.target.checked;
+      this.savePrefs();
+    });
+    this._el.querySelector('#mp-private-btn').addEventListener('click', () => {
+      this._readFields();
+      this.prefs.room = roomCode();
+      this.joinMultiplayer({ private: true });
+    });
+    this._el.querySelector('#mp-rooms').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-room]');
+      if (!row) return;
+      const r = this._rooms.find((x) => x.name === row.dataset.room);
+      if (!r) return;
+      this._readFields();
+      this.prefs.room = r.name;
+      this.prefs.mode = r.mode;
+      this.joinMultiplayer({ map: r.map });
+    });
+
+    // the invite link in the pause menu
+    this._pauseEl.querySelector('#pause-invite-copy').addEventListener('click', () => {
+      const input = this._pauseEl.querySelector('#pause-invite-link');
+      const done = () => {
+        const b = this._pauseEl.querySelector('#pause-invite-copy');
+        b.textContent = 'COPIED';
+        setTimeout(() => (b.textContent = 'COPY'), 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(input.value).then(done, () => input.select());
+      else {
+        input.select();
+        document.execCommand('copy');
+        done();
+      }
     });
 
     // Single player map choice
@@ -503,20 +617,14 @@ export class MenuManager {
     });
 
     // Multiplayer mode choice
-    const mpTeams = this._el.querySelector('#mp-mode-teams');
-    const mpDm = this._el.querySelector('#mp-mode-dm');
-    mpTeams.addEventListener('click', () => {
-      mpTeams.classList.add('active');
-      mpDm.classList.remove('active');
-      this.prefs.mode = 'teams';
-      this.savePrefs();
-    });
-    mpDm.addEventListener('click', () => {
-      mpDm.classList.add('active');
-      mpTeams.classList.remove('active');
-      this.prefs.mode = 'dm';
-      this.savePrefs();
-    });
+    const modeCards = this._el.querySelectorAll('[data-mode]');
+    for (const card of modeCards) {
+      card.addEventListener('click', () => {
+        for (const c of modeCards) c.classList.toggle('active', c === card);
+        this.prefs.mode = card.dataset.mode;
+        this.savePrefs();
+      });
+    }
 
     // Single player Deploy button
     this._el.querySelector('#sp-deploy-btn').addEventListener('click', () => {
@@ -525,21 +633,40 @@ export class MenuManager {
 
     // Multiplayer Join button
     this._el.querySelector('#mp-join-btn').addEventListener('click', () => {
-      const serverInput = this._el.querySelector('#mp-server-input');
-      const nameInput = this._el.querySelector('#mp-name-input');
-      const roomInput = this._el.querySelector('#mp-room-input');
-
-      this.prefs.server = serverInput.value.trim() || 'ws://localhost:8787';
-      this.prefs.name = nameInput.value.trim() || 'player';
-      this.prefs.room = roomInput.value.trim() || 'public';
-      this.savePrefs();
-
+      this._readFields();
       this.joinMultiplayer();
+    });
+
+    // Settings (start menu tab and pause dialog)
+    this._el.querySelector('#tab-settings-btn').addEventListener('click', () => this.settings.show());
+    this._pauseEl.querySelector('#pause-settings-btn').addEventListener('click', () => this.settings.show());
+    this._pauseEl.querySelector('#pause-controls-btn').addEventListener('click', () => this.showControls(false));
+    this._el.querySelector('#menu-controls-link').addEventListener('click', (e) => {
+      e.preventDefault();
+      this.showControls(false);
+    });
+    // feedback: a box in the pause menu, sent to the game server
+    const fbBox = this._pauseEl.querySelector('#pause-feedback');
+    const fbText = this._pauseEl.querySelector('#pause-feedback-text');
+    const fbStatus = this._pauseEl.querySelector('#pause-feedback-status');
+    this._pauseEl.querySelector('#pause-feedback-btn').addEventListener('click', () => {
+      fbBox.style.display = fbBox.style.display === 'none' ? 'block' : 'none';
+      if (fbBox.style.display === 'block') fbText.focus();
+    });
+    this._pauseEl.querySelector('#pause-feedback-send').addEventListener('click', async () => {
+      const text = fbText.value.trim();
+      if (!text) return fbText.focus();
+      fbStatus.textContent = 'Sending…';
+      fbStatus.style.color = '#7089a8';
+      const ok = await sendReport(this._feedbackServer(), 'feedback', text, await gameInfo(this.ctx));
+      fbStatus.textContent = ok ? 'Thanks! We read every message.' : "Couldn't reach the server. Try again in a moment.";
+      fbStatus.style.color = ok ? '#7fe08a' : '#f87171';
+      if (ok) fbText.value = '';
     });
 
     // Pause Dialog buttons
     this._pauseEl.querySelector('#pause-resume-btn').addEventListener('click', () => {
-      this.hidePauseMenu();
+      this.resume();
     });
 
     this._pauseEl.querySelector('#pause-exit-btn').addEventListener('click', () => {
@@ -569,13 +696,32 @@ export class MenuManager {
       }
     });
 
-    // Detect pointer unlock during active gameplay to open pause menu
+    // The browser releases the mouse on ESC without always delivering the
+    // keydown: losing a lock we had during play opens the menu.
+    let wasLocked = false;
     document.addEventListener('pointerlockchange', () => {
       const isLocked = document.pointerLockElement === this.ctx.canvas;
-      if (!isLocked && !this.isOpen && !this.isPauseOpen && window.__owPhase === 'running') {
+      // the buy menu releases the mouse on purpose: that's not a pause
+      const buying = this.ctx.peek('buy') && this.ctx.peek('buy').open;
+      if (wasLocked && !isLocked && !this.isOpen && !this.isPauseOpen && !buying && window.__owPhase === 'running') {
         triggerPause();
       }
+      wasLocked = isLocked;
     });
+  }
+
+  // Where feedback goes: the server we play on, or the page's default one.
+  _feedbackServer() {
+    return this.ctx.config.server || DEFAULT_SERVER;
+  }
+
+  // The controls card. `play`: the first game ever (its button takes the
+  // mouse). Single player waits behind it.
+  async showControls(play) {
+    const single = !this.ctx.config.server;
+    if (single) this.ctx.time.state.scale = 0;
+    await showControls({ play, canvas: this.ctx.canvas });
+    if (single && !this.isOpen && !this.isPauseOpen) this.ctx.time.state.scale = 1;
   }
 
   showStartMenu() {
@@ -584,27 +730,43 @@ export class MenuManager {
     this._pauseEl.classList.remove('active');
     this._el.classList.add('active');
     document.exitPointerLock();
+    // nothing moves (or shoots at you) behind the start menu
+    if (!this.ctx.config.server) this.ctx.time.state.scale = 0;
   }
 
   hideStartMenu() {
     this.isOpen = false;
+    clearTimeout(this._roomsTimer);
     this._el.classList.remove('active');
+    this.ctx.time.state.scale = 1;
   }
 
   showPauseMenu() {
     if (this.isOpen) return;
     this.isPauseOpen = true;
+    const cfg = this.ctx.config;
+    const box = this._pauseEl.querySelector('#pause-invite');
+    box.style.display = cfg.server ? 'block' : 'none';
+    if (cfg.server) this._pauseEl.querySelector('#pause-invite-link').value = inviteUrl(location.href, cfg.room, cfg.server, DEFAULT_SERVER);
     this._pauseEl.classList.add('active');
     document.exitPointerLock();
+    // Single player pauses behind the menu; online the match goes on.
+    if (!this.ctx.config.server) this.ctx.time.state.scale = 0;
   }
 
   hidePauseMenu() {
     this.isPauseOpen = false;
     this._pauseEl.classList.remove('active');
-    // Re-lock mouse pointer to return to match
-    setTimeout(() => {
-      this.ctx.canvas.requestPointerLock();
-    }, 50);
+    this.ctx.time.state.scale = 1;
+  }
+
+  // RESUME GAME: close the menu and capture the mouse again. Called from the
+  // button's click so the browser accepts the request (it needs a user
+  // gesture); a second request while one is pending makes the browser drop
+  // and re-take the lock, which used to look like "ESC" and reopen the menu.
+  resume() {
+    this.hidePauseMenu();
+    if (document.pointerLockElement !== this.ctx.canvas) this.ctx.canvas.requestPointerLock();
   }
 
   deploySinglePlayer() {
@@ -631,25 +793,107 @@ export class MenuManager {
     location.href = url.href;
   }
 
-  joinMultiplayer() {
+  // `map`: an existing room's map (saves a reload); `private`: a new room
+  // that stays out of the room list.
+  joinMultiplayer({ map = null, private: hidden = false } = {}) {
     this.savePrefs();
     const url = new URL(location.href);
     url.search = '';
     url.searchParams.set('server', this.prefs.server);
     url.searchParams.set('name', this.prefs.name);
-    url.searchParams.set('map', this.prefs.mode === 'teams' ? 'arena' : this.prefs.map);
+    url.searchParams.set('map', map || (this.prefs.mode === 'dm' ? this.prefs.map : 'arena')); // team modes play the arena
     url.searchParams.set('mode', this.prefs.mode);
     url.searchParams.set('room', this.prefs.room);
+    if (hidden) url.searchParams.set('private', '1');
+    if (!this.prefs.bots) url.searchParams.set('bots', '0');
 
     location.href = url.href;
   }
 
-  exitMatch() {
-    // If online, close socket connection gracefully
-    const net = this.ctx.peek('net');
-    if (net && net.ws) {
-      net.close();
+  // Name, room and server from the fields into prefs.
+  _readFields() {
+    const q = (id) => this._el.querySelector(id).value.trim();
+    this.prefs.server = q('#mp-server-input') || DEFAULT_SERVER;
+    this.prefs.name = q('#mp-name-input') || 'player';
+    this.prefs.room = q('#mp-room-input') || 'public';
+    this.savePrefs();
+  }
+
+  // The room list, refreshed while the multiplayer tab is open.
+  async _pollRooms() {
+    clearTimeout(this._roomsTimer);
+    if (!this.isOpen) return;
+    const status = this._el.querySelector('#mp-rooms-status');
+    try {
+      this._rooms = await this._fetchRooms();
+      status.textContent = `${this._rooms.length} open · ${this._rooms.reduce((n, r) => n + r.players, 0)} playing`;
+    } catch {
+      this._rooms = [];
+      status.textContent = 'server not reachable';
     }
+    this._renderRooms();
+    this._roomsTimer = setTimeout(() => this._pollRooms(), ROOMS_POLL_MS);
+  }
+
+  async _fetchRooms() {
+    const url = roomsUrl(this._el.querySelector('#mp-server-input').value.trim() || DEFAULT_SERVER);
+    if (!url) throw new Error('bad server address');
+    const res = await fetch(url, { cache: 'no-store' });
+    const body = await res.json();
+    return Array.isArray(body.rooms) ? body.rooms : [];
+  }
+
+  _renderRooms() {
+    const list = this._el.querySelector('#mp-rooms');
+    if (!this._rooms.length) {
+      list.innerHTML = '<div style="color:#7089a8;font-size:12px;padding:8px 2px;">No public matches right now. Quick Play starts one.</div>';
+      return;
+    }
+    const phaseText = (r) => (r.phase === 0 ? 'warmup' : r.mode === 'dm' ? 'in progress' : `round ${r.round} · ${r.score[0]}–${r.score[1]}`);
+    list.innerHTML = this._rooms
+      .map((r) => {
+        const full = r.players >= r.max;
+        return (
+          `<div data-room="${escapeHtml(r.name)}" style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 10px;border-radius:6px;` +
+          `background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);cursor:${full ? 'default' : 'pointer'};opacity:${full ? 0.5 : 1};font-size:13px;">` +
+          `<span><b style="color:#e2e8f0">${escapeHtml(r.name)}</b> <span style="color:#7089a8">· ${MODE_LABELS[r.mode] || r.mode} · ${escapeHtml(r.map)} · ${phaseText(r)}</span></span>` +
+          `<span style="color:${full ? '#f87171' : '#7fe08a'};white-space:nowrap">${r.players}/${r.max}${full ? ' FULL' : ''}` +
+          `${r.bots ? ` <span style="color:#7089a8">+${r.bots} bots</span>` : ''}</span></div>`
+        );
+      })
+      .join('');
+  }
+
+  // The busiest public room in the chosen mode, or a fresh public one.
+  async _quickPlay() {
+    this._readFields();
+    let rooms = [];
+    try {
+      rooms = await this._fetchRooms();
+    } catch {
+      // can't see the list: just try the default room for this mode
+    }
+    const pick = pickQuickPlay(rooms, this.prefs.mode);
+    this.prefs.room = pick ? pick.name : `public-${this.prefs.mode}`;
+    this.joinMultiplayer({ map: pick ? pick.map : null });
+  }
+
+  // Opened from an invite link: the multiplayer tab, room filled in.
+  _showInvite(invite) {
+    this._showMultiplayerTab();
+    this._el.querySelector('#mp-room-input').value = invite.room;
+    if (invite.server) this._el.querySelector('#mp-server-input').value = invite.server;
+    const banner = this._el.querySelector('#mp-invite');
+    banner.style.display = 'block';
+    banner.innerHTML = `You've been invited to room <b>${escapeHtml(invite.room)}</b>. Enter your name and join.`;
+    this._el.querySelector('#mp-join-btn').textContent = `JOIN ${invite.room}`;
+    this._el.querySelector('#mp-name-input').focus();
+  }
+
+  exitMatch() {
+    // If online, leave the server cleanly before navigating away
+    const net = this.ctx.peek('net');
+    if (net) net.close();
 
     this.hidePauseMenu();
 
@@ -664,6 +908,8 @@ export class MenuManager {
     this._subs.length = 0;
     if (this._el) this._el.remove();
     if (this._pauseEl) this._pauseEl.remove();
+    if (this.settings) this.settings.dispose();
+    if (this._offErrors) this._offErrors();
     const style = document.getElementById('ow-menu-styles');
     if (style) style.remove();
   }

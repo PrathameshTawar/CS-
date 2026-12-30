@@ -67,15 +67,23 @@ export class MySystem {
 | `world` | `src/world/` | level geometry, the modular building kit, props, set dressing, static collision meshes. Layout randomness comes from `layoutRng(seed)` (`shared/map.js`) so the server can rebuild the colliders headlessly |
 | `physics` | `src/physics/` | the client's `CollisionWorld` (`shared/collision.js`): raycasts, character controller collision; rigid bodies, ragdolls, penetration |
 | `player` | `src/player/` | camera feel, sprint/slide/mantle/lean, health; the movement step itself is `shared/movement.js` |
-| `weapons` | `src/weapons/` | weapon meshes, viewmodel rig, ADS, recoil, sway, bob, reload & inspect animation, ballistics |
+| `weapons` | `src/weapons/` | the loadout (primary + pistol) and switching, weapon meshes, viewmodel rig, ADS and the sniper scope, recoil, sway, bob, draw/reload/inspect animation, ballistics. Combat clocks run on fixed steps, like the server's |
+| `grenades` | `src/grenades/` | grenades on the client: inventory, throwing (with prediction), flights, smoke clouds, flash blindness, HE blasts; the weapons system holds them (key 4) |
+| `spectate` | `src/spectate/` | while dead online: the death camera (on your killer) and spectating teammates; owns the camera then |
+| `bomb` | `src/bomb/` | Bomb Defusal on the client: the bomb model, plant/defuse bar and hints, beeps, the explosion (online only; the server runs the rules) |
+| `buy` | `src/buy/` | the buy menu (B), money and buy-time HUD; online it asks the server through `net` |
 | `fx` | `src/fx/` | GPU particles, muzzle flash, tracers, impacts, decals, smoke, blood, shells |
 | `ai` | `src/ai/` | enemy characters, navigation, perception, cover selection, combat behaviour |
-| `ui` | `src/ui/` | HUD, crosshair, hitmarkers, damage indicators, ammo, killfeed, menus |
+| `ui` | `src/ui/` | HUD, crosshair, hitmarkers, damage indicators, ammo, killfeed, menus, the settings panel (`src/ui/settings.js`; the stored values and their rules are `src/core/settings.js`), the first-play controls card (`src/ui/controls.js`), feedback and error reports (`src/ui/feedback.js`) |
 | `audio` | `src/audio/` | synthesized weapon/foley audio, spatialisation, reverb, occlusion, mix |
 | `net` | `src/net/` | multiplayer client (only with `?server=`): input upload, prediction/reconciliation, remote-player interpolation and stand-in meshes. Replaces `ai` when online |
 
 Shared, owned by the lead (do not edit): `src/core/`, `src/main.js`,
-`src/dev/`, `shared/`, `tests/`, `tools/`, `vite.config.js`.
+`src/dev/`, `src/characters/`, `shared/`, `tests/`, `tools/`, `vite.config.js`.
+
+`src/characters/soldier.js` is the procedural soldier (skinned boxes on a
+skeleton, walk/aim/crouch pose) used by both `ai` and `net`; plain
+functions, not a subsystem.
 
 ### `shared/` — client/server gameplay
 
@@ -83,9 +91,15 @@ Shared, owned by the lead (do not edit): `src/core/`, `src/main.js`,
 |---|---|
 | `shared/rng.js` | the seeded PRNG (`src/core/rng.js` re-exports it) |
 | `shared/collision.js` | `CollisionWorld`: slab raycasts, overlap tests, the axis-separated character mover. It resolves overlap after each move instead of sweeping, so per-step deltas must stay small (fixed steps keep them under 10 cm) |
-| `shared/movement.js` | `createMoveState`, `stepMove`: one fixed step of walk/run/crouch/jump |
+| `shared/movement.js` | `createMoveState`, `stepMove`: one fixed step of walk/run/crouch/jump/fall (on the ground it follows steps down; in the air it falls until it lands), `settle` (a spawn put down on the floor), `fallDamage` |
 | `shared/map.js` | `layoutRng(seed)`, and `buildColliders(seed)`, which runs the world headlessly in Node and returns its static colliders |
 | `shared/combat.js` | rifle constants, damage, the bullet trace (`traceShot`) and player hitboxes |
+| `shared/nav.js` | where players can walk, for bots: a 0.5 m grid of standable floor built from the colliders (only what's reachable from a spawn), straight-walk checks and A* paths |
+| `shared/names.js` | the name filter the server applies (`playerName`): slurs and obscenities, through tricks, and no "BOT …" |
+| `shared/lobby.js` | finding a match: room codes, the room-list address, Quick Play's pick, invite links |
+| `shared/grenades.js` | grenade table, the deterministic flight (`stepFlight`), HE damage and flash duration |
+| `shared/bomb.js` | Bomb Defusal numbers (plant/defuse/bomb times, radius, rewards) and `siteAt` |
+| `shared/weapons.js` | the weapon table (prices, fire rate, ammo, damage, spread, draw/reload times) and the round economy |
 | `shared/protocol.js` | the wire protocol: message shapes, rates, input validation, state packing |
 
 ### Multiplayer
@@ -103,6 +117,37 @@ the rules without sockets; `index.js` adds HTTP + WebSocket, rooms and the
 - The client predicts with the same `stepMove`, rewinds to each snapshot and
   replays unacknowledged inputs; with 200 ms RTT the correction is 0 m.
   Remote players render 100 ms in the past, interpolated between snapshots.
+- The welcome carries a resume token. A connection that drops (any close but
+  1000/1001/1005, the deliberate ones) leaves its player in the room, away,
+  for 30 s; a hello with the token in that time takes the same player back
+  (`resumed: true`). The client reconnects on its own (`reconnecting`,
+  frozen, retrying every 2 s for 25 s) and resets its prediction buffers;
+  if the hold ran out it's a fresh join under a new id. Kicked players
+  can't resume. A resume also takes over a player whose old connection the
+  server hasn't noticed is dead. Dead links are found from both ends: the
+  server pings every 10 s and drops a client that missed the last pong; the
+  client treats 5 s without a message as a dropped link.
+- Idle players: `Room` counts ticks a living, unfrozen player with company
+  sends no movement, look change or action (`player.idle`); the server
+  kicks at `rules.afkTicks` (90 s) with error code `afk`.
+- Bots (`server/bots.js`) are room players whose input comes from a `Bot`
+  instead of a socket: each tick it queues one input plus any shot, reload
+  or switch, so the server's own rules move it and time and resolve its
+  shots (lag compensation sees `viewTick` = now). It perceives line of
+  sight against the static map (smoke clouds, tracked by the room, block
+  it), gunfire within 25 m and who shot it; it aims with a 0.4-0.7 s
+  reaction and a settling error plus per-shot spread. Goals come from the
+  mode: carry the bomb to this round's shared site and plant, hold a site
+  and defuse, or hunt. `Room.balanceBots()` keeps `bots` players in even
+  teams as people come and go; a full room drops a bot for a person; the
+  room list counts people (`players`) and `bots` separately.
+- Feedback: `POST /feedback` takes `{ kind: 'feedback' | 'error', text,
+  info }` (text/plain, so no CORS preflight from other sites; 6 KB; 20
+  per address per 10 min; no addresses stored); `GET /feedback?key=`
+  shows them when `FEEDBACK_KEY` matches, else 404. The client side is
+  `src/ui/feedback.js` (the pause menu's box, and uncaught errors).
+- WebSocket compression is opt-in (`COMPRESS=1`): about 5x less traffic
+  for about 4x the server CPU.
 - The net system connects on its first frame, after boot: shader prewarm can
   block the page for seconds and would otherwise stall the handshake.
 - Shots and reloads ride the input stream, tagged with the input seq they
@@ -113,6 +158,10 @@ the rules without sockets; `index.js` adds HTTP + WebSocket, rooms and the
 - Lag compensation: the server records every player's hitbox each tick (64
   ticks kept) and rewinds the other players to the tick the shooter saw,
   at most 400 ms back.
+- Fall damage is the server's: a landing step faster than
+  `SAFE_FALL_SPEED` costs `fallDamage(impact)`, sent as `EV_HIT` from
+  shooter 0 (the world), and a deadly one is `EV_KILL` with `KILL_BY_FALL`.
+  The client predicts the landing (camera dip, shake, sound), not the damage.
 - The client's weapon still traces locally for instant tracers and blood:
   `net` gives remote players client-side `flesh` hitboxes. Damage,
   hitmarkers, kills and respawns come only from the server.
@@ -134,13 +183,25 @@ Emit and listen via `ctx.events`. Payloads are plain objects. The canonical set:
 |---|---|---|
 | `weapon:fire` | `{ weapon, origin: {x,y,z}, dir: {x,y,z}, seed }` | weapons |
 | `weapon:reload` | `{ weapon, phase }` | weapons |
+| `weapon:switch` | `{ slot, weapon }` — a weapon is being drawn (net sends it to the server) | weapons |
 | `weapon:shell` | `{ position, velocity }` | weapons |
 | `bullet:impact` | `{ point, normal, surface, incident, damage }` | physics |
 | `bullet:tracer` | `{ from, to, speed }` | weapons |
 | `damage:dealt` | `{ target, amount, headshot, killed, point }` | ai / physics |
 | `damage:taken` | `{ amount, from, health }` | player |
 | `actor:death` | `{ actor, point, impulse }` | ai |
-| `player:kill` | `{ killer, victim, headshot, byMe, onMe }` (names; `killer: null` = fell off the map) | net, player |
+| `actor:fire` | `{ origin, weapon? }` — another shooter fired (AI soldier, remote player) | ai, net |
+| `actor:footstep` | `{ position, running }` — another character's step | net |
+| `bomb:event` | `{ kind, player, name, site, byMe }` — planted / defused / exploded / dropped / picked up (protocol `BOMBEV_*`) | net |
+| `grenade:throw` | `{ type, origin, dir, lob }` — our throw, for the server | grenades |
+| `grenade:thrown` | `{ type, lob }` — any local throw (sound) | grenades |
+| `grenade:spawn` / `grenade:pop` | the server's throw and detonation events | net |
+| `grenade:effect` | `{ type, position }` — a grenade went off here | grenades |
+| `flash:blind` | `{ duration }` — we were flashed | grenades |
+| `explosion` | `{ point, radius, damage }` — single-player HE (the AI takes damage) | grenades |
+| `bomb:beep` | `{ position, urgent }` — the planted bomb's beep | bomb |
+| `match:halftime` | `{ attackers }` — teams switch sides | net |
+| `player:kill` | `{ killer, victim, headshot, weapon?, byMe, onMe }` (names; `killer: null` = fell off the map; `weapon` its display name) | net, player |
 
 `damage:dealt` semantics: `target` is who the damage lands ON. When an enemy
 round connects, `target` is `'player'`; the player system applies it and emits

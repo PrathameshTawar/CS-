@@ -8,6 +8,7 @@
 //   zero fixed steps (above 120 fps), so step presses are cleared by
 //   `endSteps()` only after a frame that ran at least one step; a press is
 //   never lost between steps.
+// - wheel(): mouse-wheel notches this frame (+1 down, -1 up), while locked.
 
 const KEYMAP = {
   forward: ['KeyW', 'ArrowUp'],
@@ -15,7 +16,8 @@ const KEYMAP = {
   left: ['KeyA', 'ArrowLeft'],
   right: ['KeyD', 'ArrowRight'],
   sprint: ['ShiftLeft', 'ShiftRight'],
-  crouch: ['ControlLeft', 'ControlRight'],
+  // C as well: Ctrl+W (crouch-walking) closes a browser tab
+  crouch: ['ControlLeft', 'ControlRight', 'KeyC'],
   jump: ['Space'],
   reload: ['KeyR'],
   leanLeft: ['KeyQ'],
@@ -23,6 +25,10 @@ const KEYMAP = {
   interact: ['KeyF'],
   inspect: ['KeyX'],
   use: ['KeyG'],
+  slot1: ['Digit1'], // primary
+  slot2: ['Digit2'], // pistol
+  grenade: ['Digit4'], // take out a grenade (again: the next type)
+  buy: ['KeyB'],
 };
 
 export function createInput(ctx) {
@@ -32,6 +38,7 @@ export function createInput(ctx) {
   const stepPressed = new Set(); // since the last endSteps()
   const buttons = { fire: false, ads: false, firePressed: false, adsPressed: false };
   const aim = { dx: 0, dy: 0, sensitivity: 1 };
+  let wheel = 0;
   const _aimOut = { dx: 0, dy: 0 }; // reused to avoid per-frame allocation
   let locked = false;
   const canvas = ctx.canvas;
@@ -43,8 +50,15 @@ export function createInput(ctx) {
     return null;
   };
 
+  // Typing into a text field (menu name, server address) is not gameplay:
+  // don't treat it as actions and don't swallow the keystroke.
+  const typing = (e) => {
+    const t = e.target;
+    return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable === true);
+  };
+
   const onKeyDown = (e) => {
-    if (e.code === 'Escape' || e.code === 'Tab') return;
+    if (e.code === 'Escape' || e.code === 'Tab' || typing(e)) return;
     const a = actionOf(e.code);
     if (a) {
       if (!keysDown.has(e.code)) {
@@ -69,7 +83,9 @@ export function createInput(ctx) {
   };
   const onMouseDown = (e) => {
     if (!locked) {
-      lock(); // the engage click must not also fire a shot
+      // Only a click on the game view engages (it must not also fire a shot).
+      // Clicks on menus and their fields must not capture the mouse.
+      if (e.target === canvas) lock();
       return;
     }
     if (e.button === 0) {
@@ -83,6 +99,9 @@ export function createInput(ctx) {
   const onMouseUp = (e) => {
     if (e.button === 0) buttons.fire = false;
     else if (e.button === 2) buttons.ads = false;
+  };
+  const onWheel = (e) => {
+    if (locked && e.deltaY !== 0) wheel += Math.sign(e.deltaY);
   };
   const onContextMenu = (e) => e.preventDefault();
   const onLockChange = () => {
@@ -103,6 +122,7 @@ export function createInput(ctx) {
   document.addEventListener('mouseup', onMouseUp);
   document.addEventListener('contextmenu', onContextMenu);
   document.addEventListener('pointerlockchange', onLockChange);
+  document.addEventListener('wheel', onWheel, { passive: true });
 
   const api = {
     get locked() {
@@ -132,6 +152,9 @@ export function createInput(ctx) {
     adsPressed() {
       return buttons.adsPressed;
     },
+    wheel() {
+      return wheel;
+    },
     consumeAim() {
       _aimOut.dx = aim.dx * aim.sensitivity;
       _aimOut.dy = aim.dy * aim.sensitivity;
@@ -148,6 +171,7 @@ export function createInput(ctx) {
       buttons.adsPressed = false;
       aim.dx = 0;
       aim.dy = 0;
+      wheel = 0;
     },
     dispose() {
       document.removeEventListener('keydown', onKeyDown);
@@ -157,6 +181,7 @@ export function createInput(ctx) {
       document.removeEventListener('mouseup', onMouseUp);
       document.removeEventListener('contextmenu', onContextMenu);
       document.removeEventListener('pointerlockchange', onLockChange);
+      document.removeEventListener('wheel', onWheel);
     },
   };
   return api;

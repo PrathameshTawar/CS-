@@ -16,6 +16,10 @@ import { PhysicsSystem } from './physics/index.js';
 import { FxSystem } from './fx/index.js';
 import { PlayerSystem } from './player/index.js';
 import { WeaponSystem } from './weapons/index.js';
+import { BuySystem } from './buy/index.js';
+import { BombSystem } from './bomb/index.js';
+import { GrenadeSystem } from './grenades/index.js';
+import { SpectateSystem } from './spectate/index.js';
 import { AiSystem } from './ai/index.js';
 import { AudioSystem } from './audio/index.js';
 import { UiSystem } from './ui/index.js';
@@ -45,6 +49,10 @@ async function boot() {
       new FxSystem(),
       new PlayerSystem(),
       new WeaponSystem(),
+      new BuySystem(),
+      new BombSystem(),
+      new GrenadeSystem(),
+      new SpectateSystem(),
       // multiplayer replaces the AI squad (their damage is client-side only)
       ...(online ? [] : [new AiSystem()]),
       new AudioSystem(),
@@ -76,6 +84,7 @@ async function boot() {
           overlay.remove();
         } else {
           overlay.style.opacity = '0';
+          overlay.style.pointerEvents = 'none'; // clicks reach the game while it fades
           setTimeout(() => overlay.remove(), 700);
         }
       }

@@ -124,11 +124,15 @@ export class UiSystem {
       // multiplayer kills (net): every kill in the room, ours highlighted
       e.on('player:kill', (p) => {
         if (p.killer === null) {
-          this._feed(`${p.onMe ? 'YOU' : p.victim} FELL OFF THE MAP`, p.onMe);
+          const how = p.bomb
+            ? p.onMe ? 'WERE KILLED BY THE BOMB' : 'WAS KILLED BY THE BOMB'
+            : p.fall ? 'FELL TO ' + (p.onMe ? 'YOUR' : 'THEIR') + ' DEATH' : 'FELL OFF THE MAP';
+          this._feed(`${p.onMe ? 'YOU' : p.victim} ${how}`, p.onMe);
           return;
         }
         const hs = p.headshot ? ' ✛' : '';
-        this._feed(`${p.byMe ? 'YOU' : p.killer} ▸ ${p.onMe ? 'YOU' : p.victim}${hs}`, p.byMe || p.onMe);
+        const gun = p.weapon ? ` [${p.weapon}]` : '';
+        this._feed(`${p.byMe ? 'YOU' : p.killer}${gun} ▸ ${p.onMe ? 'YOU' : p.victim}${hs}`, p.byMe || p.onMe);
       }),
     );
   }
@@ -179,7 +183,7 @@ export class UiSystem {
     this._chBot.style.top = '1px';
     this._chL.style.left = `-${off}px`;
     this._chR.style.left = '1px';
-    this._cross.style.opacity = String(ads > 0.5 ? 0.25 : 1);
+    this._cross.style.opacity = String((w && w.scoped) || (p && p.dead) ? 0 : ads > 0.5 ? 0.25 : 1);
   }
 
   dispose() {

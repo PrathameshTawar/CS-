@@ -2,6 +2,8 @@
 // config.q is the active preset. Never exceed its budgets (shadows, particles,
 // decals, lights, resolution).
 
+import { loadSettings, settingsToConfig } from './settings.js';
+
 export const QUALITY_PRESETS = {
   low: {
     label: 'LOW',
@@ -89,8 +91,10 @@ function pickPreset() {
 
 export function resolveConfig() {
   const url = new URL(location.href);
+  // the player's saved settings (core/settings.js); URL parameters win
+  const settings = settingsToConfig(loadSettings(), url.searchParams);
   const q = (url.searchParams.get('q') || url.searchParams.get('quality') || '').toLowerCase();
-  const quality = QUALITY_PRESETS[q] ? q : pickPreset();
+  const quality = QUALITY_PRESETS[q] ? q : settings.quality || pickPreset();
   const timeOfDay = (url.searchParams.get('time') || 'golden').toLowerCase();
   const seed = Number(url.searchParams.get('seed')) || 0x5eed1234;
   const shot = (url.searchParams.get('shot') || '').toLowerCase();
@@ -104,18 +108,38 @@ export function resolveConfig() {
     // headless captures are bit-identical run to run.
     shot: shot || null,
     exposure: Number(url.searchParams.get('exp')) || 1.0,
-    fov: Number(url.searchParams.get('fov')) || 70,
-    mouseSensitivity: Number(url.searchParams.get('sens')) || 0.0022,
+    fov: settings.fov,
+    mouseSensitivity: settings.mouseSensitivity,
+    invertY: settings.invertY,
+    volume: settings.volume,
+    showStats: settings.showStats,
     bloomStrength: Number(url.searchParams.get('bloom')) || 1.0,
     debug: url.searchParams.has('debug'),
     // Multiplayer: `?server=ws://host:8787` joins a server (see server/);
     // `room` and `name` are optional. Without it the game is single player.
     server: url.searchParams.get('server') || null,
     room: url.searchParams.get('room') || 'public',
+    // a room this player creates stays out of the public room list
+    privateRoom: url.searchParams.has('private'),
+    // a room this player creates fills empty seats with bots (`bots=0`: no)
+    bots: url.searchParams.get('bots') !== '0',
     playerName: url.searchParams.get('name') || 'player',
-    // a new room's mode: 'teams' (rounds, default) or 'dm' (free-for-all)
-    mode: url.searchParams.get('mode') === 'dm' ? 'dm' : 'teams',
+    // a new room's mode: 'bomb' (Bomb Defusal, default; team rounds on a
+    // map without bomb sites), 'teams' (elimination rounds) or 'dm'
+    mode: ['dm', 'teams'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'bomb',
     // map: 'plaza' (default for single player) or 'arena' (competitive 3-lane)
     map: (url.searchParams.get('map') || 'plaza').toLowerCase(),
   };
+}
+
+// The multiplayer server a fresh player connects to. A build can name one
+// (VITE_SERVER_URL, e.g. for a page hosted apart from the server). Otherwise
+// a page served by the game server itself connects back to the same host;
+// the Vite dev and preview servers (5173, 4173) and file:// pages fall back
+// to a local server.
+export function defaultServerUrl(loc, configured = '') {
+  if (configured) return configured;
+  const web = loc.protocol === 'http:' || loc.protocol === 'https:';
+  if (!web || loc.port === '5173' || loc.port === '4173') return 'ws://localhost:8787';
+  return `${loc.protocol === 'https:' ? 'wss' : 'ws'}://${loc.host}`;
 }
