@@ -230,22 +230,31 @@ export class Room {
     if (p.queue.length > MAX_QUEUE) {
       p.dropped += p.queue.length - MAX_QUEUE;
       p.queue.splice(0, p.queue.length - MAX_QUEUE);
+      const minSeq = p.queue[0].seq;
+      p.actions = p.actions.filter((a) => a.seq >= minSeq);
     }
+    const minActionSeq = p.queue.length ? p.queue[0].seq : p.lastSeq + 1;
+    let addedAction = false;
     if (shots !== undefined) {
       if (!Array.isArray(shots) || shots.length > MAX_SHOTS_PER_MESSAGE) return false;
       for (const raw of shots) {
         const shot = readShot(raw);
         if (!shot) return false;
+        if (shot.seq < minActionSeq) continue;
         p.actions.push({ seq: shot.seq, shot });
+        addedAction = true;
       }
     }
     if (reloads !== undefined) {
       if (!Array.isArray(reloads) || reloads.length > MAX_SHOTS_PER_MESSAGE) return false;
       for (const seq of reloads) {
         if (!Number.isInteger(seq) || seq < 0) return false;
+        if (seq < minActionSeq) continue;
         p.actions.push({ seq, reload: true });
+        addedAction = true;
       }
     }
+    if (addedAction && p.actions.length > 1) p.actions.sort((a, b) => a.seq - b.seq);
     if (p.actions.length > MAX_PENDING_ACTIONS) p.actions.splice(0, p.actions.length - MAX_PENDING_ACTIONS);
     return true;
   }
@@ -395,7 +404,7 @@ export class Room {
   }
 
   _reload(p) {
-    if (p.dead || p.reloadStart >= 0 || p.ammo >= MAG_SIZE || p.reserve <= 0) return;
+    if (p.dead || this.frozen || p.reloadStart >= 0 || p.ammo >= MAG_SIZE || p.reserve <= 0) return;
     p.reloadStart = p.steps;
   }
 
