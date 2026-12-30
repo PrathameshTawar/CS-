@@ -14,6 +14,7 @@
 import * as THREE from 'three';
 import { EventBus } from '../../engine/events/EventBus';
 import { EnemyController, AIState } from './EnemyController';
+import { computeCoverFlankPath } from '../tactics/CoverTactics';
 import { GAME_EVENTS, SquadEvent, SoundEvent } from '../../gameplay/core/GameTypes';
 
 /** Event payload emitted when an enemy spots the player. */
@@ -36,6 +37,7 @@ export class Squad {
   private readonly bus: EventBus;
   private tacticTimer = 0;
   private readonly tacticUpdateInterval: number;
+  private flankSide: 1 | -1 = 1;
 
   constructor(bus: EventBus, options: SquadOptions) {
     this.bus = bus;
@@ -59,6 +61,11 @@ export class Squad {
 
   get aliveMembers(): EnemyController[] {
     return this.members.filter((m) => m.alive);
+  }
+
+  /** True when at least one alive squad member is pinned by incoming fire. */
+  isPinned(): boolean {
+    return this.aliveMembers.some((m) => m.isPinned());
   }
 
   /**
@@ -111,9 +118,19 @@ export class Squad {
     // Assign one flanker and one suppressor
     const inCombat = alive.filter((m) => m.state === AIState.Combat);
     if (inCombat.length >= 2) {
-      // Scout prefers flank; Heavy prefers suppress
-      const flanker = inCombat.find((m) => m.classDef.behavior === 'flanker') ?? inCombat[0];
-      const suppressor = inCombat.find((m) => m.classDef.behavior === 'frontal') ?? inCombat[1];
+      const pinned = this.isPinned();
+      // When pinned, prefer an unpinned (or least-suppressed) member to flank through cover
+      const sortedBySuppression = [...inCombat].sort(
+        (a, b) => a.getSuppression() - b.getSuppression()
+      );
+      const flanker = pinned
+        ? sortedBySuppression.find((m) => m.classDef.behavior === 'flanker' && !m.isPinned()) ??
+          sortedBySuppression[0]
+        : inCombat.find((m) => m.classDef.behavior === 'flanker') ?? inCombat[0];
+      const suppressor =
+        inCombat.find((m) => m !== flanker && m.classDef.behavior === 'frontal') ??
+        inCombat.find((m) => m !== flanker) ??
+        inCombat[1];
 
       for (const member of alive) {
         member.role = 'support';
@@ -121,18 +138,23 @@ export class Squad {
       flanker.role = 'flank';
       suppressor.role = 'suppress';
 
-      // Flanker moves to a flanking position perpendicular to the player
-      const toPlayer = new THREE.Vector3().subVectors(playerPos, flanker.position).normalize();
-      const flankPos = playerPos.clone().add(
-        new THREE.Vector3(-toPlayer.z, 0, toPlayer.x).multiplyScalar(8)
-      );
-      flanker.coverTarget = flankPos;
+      // Flanker moves along a cover-to-cover flank path around the player
+      const path = computeCoverFlankPath(flanker.position, playerPos, flanker.getPhysics(), {
+        side: this.flankSide,
+      });
+      flanker.setCoverPath(path);
+      const finalTarget = path[path.length - 1] ?? playerPos;
+      if (pinned) {
+        this.flankSide = this.flankSide === 1 ? -1 : 1;
+      }
 
       const event: SquadEvent = {
         type: 'flank',
         squadId: this.id,
-        message: `${flanker.name} flanking left! ${suppressor.name} covering.`,
-        position: { x: flankPos.x, y: flankPos.y, z: flankPos.z },
+        message: pinned
+          ? `Pinned! ${flanker.name} flanking through cover, ${suppressor.name} suppressing.`
+          : `${flanker.name} flanking left! ${suppressor.name} covering.`,
+        position: { x: finalTarget.x, y: finalTarget.y, z: finalTarget.z },
       };
       this.bus.emit(GAME_EVENTS.SQUAD, event);
     }
