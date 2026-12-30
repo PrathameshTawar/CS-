@@ -175,10 +175,12 @@ export interface SquadEvent {
     | 'ambush'
     | 'hold'
     | 'search'
-    | 'reinforce';
+    | 'reinforce'
+    | 'push';
   squadId: number;
   message: string;
   position?: { x: number; y: number; z: number };
+  utility?: 'smoke' | 'flash';
 }
 
 export interface PickupEvent {
