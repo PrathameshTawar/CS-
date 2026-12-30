@@ -19,8 +19,12 @@ export class UiSystem {
     this._subs = [];
     this._hitT = 0;
     this._killT = 0;
+    this._headshotHit = false;
     this._hurtT = 0;
     this._crossKick = 0;
+    this._streak = 0;
+    this._elimT = 0;
+    this._pulseT = 0;
 
     if (ctx.config.shot) return; // no DOM HUD in captured frames
 
@@ -97,6 +101,18 @@ export class UiSystem {
     el.appendChild(kf);
     this._killfeed = kf;
 
+    // Roblox-tactical elimination / XP streak banner (center-bottom)
+    const elim = document.createElement('div');
+    elim.id = 'hud-elim';
+    elim.style.cssText =
+      'position:absolute;left:50%;bottom:18%;transform:translate(-50%,0) scale(0.92);' +
+      'padding:6px 16px;border-radius:4px;background:rgba(12,16,22,0.78);' +
+      'border:1px solid rgba(255,255,255,0.16);border-bottom:3px solid #ff4d4d;' +
+      'color:#f4f7fb;font-weight:700;font-size:14px;letter-spacing:1.4px;' +
+      'text-shadow:0 1px 3px #000;opacity:0;transition:opacity 0.14s,transform 0.14s;text-align:center;';
+    el.appendChild(elim);
+    this._elim = elim;
+
     document.body.appendChild(el);
     this._el = el;
   }
@@ -108,7 +124,13 @@ export class UiSystem {
       e.on('damage:dealt', (p) => {
         if (!p || p.target === 'player') return; // enemy rounds don't mark
         this._hitT = 0.16;
-        if (p.killed) this._killT = 0.3;
+        this._headshotHit = Boolean(p.headshot);
+        if (p.killed) {
+          this._killT = 0.32;
+          if (!this.player.serverAuthority) {
+            this._showElim(nameOf(p.actor), Boolean(p.headshot));
+          }
+        }
       }),
       e.on('actor:death', (p) => {
         this._feed('YOU ▸ ' + nameOf(p.actor), true);
@@ -116,13 +138,17 @@ export class UiSystem {
       e.on('damage:taken', (p) => {
         this._hurtT = 0.5;
         this._feed(`DAMAGE ${Math.round(p.amount)}`, false);
-        if (p.health <= 0) this._feed('YOU DIED', true);
+        if (p.health <= 0) {
+          this._streak = 0;
+          this._feed('YOU DIED', true);
+        }
       }),
       e.on('weapon:fire', () => {
         this._crossKick = 1;
       }),
       // multiplayer kills (net): every kill in the room, ours highlighted
       e.on('player:kill', (p) => {
+        if (p.onMe) this._streak = 0;
         if (p.killer === null) {
           const how = p.bomb
             ? p.onMe ? 'WERE KILLED BY THE BOMB' : 'WAS KILLED BY THE BOMB'
@@ -130,11 +156,29 @@ export class UiSystem {
           this._feed(`${p.onMe ? 'YOU' : p.victim} ${how}`, p.onMe);
           return;
         }
+        if (p.byMe) this._showElim(p.victim, Boolean(p.headshot));
         const hs = p.headshot ? ' ✛' : '';
         const gun = p.weapon ? ` [${p.weapon}]` : '';
         this._feed(`${p.byMe ? 'YOU' : p.killer}${gun} ▸ ${p.onMe ? 'YOU' : p.victim}${hs}`, p.byMe || p.onMe);
       }),
     );
+  }
+
+  _showElim(victim, headshot) {
+    if (!this._elim) return;
+    this._streak += 1;
+    this._elimT = 2.1;
+    const pts = headshot ? 150 : 100;
+    const streakLabel =
+      this._streak >= 4 ? ` • ${this._streak}x UNSTOPPABLE`
+        : this._streak === 3 ? ' • TRIPLE KILL'
+        : this._streak === 2 ? ' • DOUBLE KILL'
+        : '';
+    const hsTag = headshot ? 'HEADSHOT ' : 'ELIMINATED ';
+    this._elim.textContent = `+${pts} ${hsTag}${victim || 'HOSTILE'}${streakLabel}`;
+    this._elim.style.borderBottomColor = headshot ? '#ffcc33' : '#ff4d4d';
+    this._elim.style.opacity = '1';
+    this._elim.style.transform = 'translate(-50%,0) scale(1)';
   }
 
   _feed(text, kill) {
@@ -155,20 +199,31 @@ export class UiSystem {
     const p = this.player;
     const w = this.weapons;
 
-    // health
+    // health (+ low-HP pulse)
     const hp = p && p.health !== undefined ? p.health : 100;
     const max = 100;
     this._hpFill.style.width = `${Math.max(0, Math.min(100, hp / max * 100))}%`;
     this._hpFill.style.background = hp > 50 ? 'linear-gradient(90deg,#3fae5a,#7fe08a)' : hp > 25 ? 'linear-gradient(90deg,#d9a03c,#f0c060)' : 'linear-gradient(90deg,#c23,#f05050)';
+    this._pulseT += dt;
+    this._hpFill.style.opacity = hp > 0 && hp <= 25 ? String(0.65 + 0.35 * Math.sin(this._pulseT * 10)) : '1';
     this._hpNum.textContent = `${Math.ceil(hp)} / ${max}`;
 
-    // hitmarker + kill flash
+    // hitmarker + headshot/kill flash
     this._hitT -= dt;
     this._killT -= dt;
-    const hmOpacity = this._killT > 0 ? 0.95 : this._hitT > 0 ? 0.7 : 0;
+    const hmOpacity = this._killT > 0 ? 0.98 : this._hitT > 0 ? 0.75 : 0;
     this._hit.style.opacity = String(hmOpacity);
-    this._hit.style.borderColor = this._killT > 0 ? '#ff5a4a' : '#ffffff';
-    this._hit.style.transform = `translate(-50%,-50%) rotate(45deg) scale(${1 + (this._hitT > 0 || this._killT > 0 ? (1 - Math.max(this._hitT, this._killT) / 0.3) * 0.4 : 0)})`;
+    this._hit.style.borderColor = this._headshotHit ? '#ffcc33' : this._killT > 0 ? '#ff5a4a' : '#ffffff';
+    this._hit.style.transform = `translate(-50%,-50%) rotate(45deg) scale(${1 + (this._hitT > 0 || this._killT > 0 ? (1 - Math.max(this._hitT, this._killT) / 0.32) * 0.45 : 0)})`;
+
+    // elimination banner decay
+    if (this._elim && this._elimT > 0) {
+      this._elimT -= dt;
+      if (this._elimT <= 0) {
+        this._elim.style.opacity = '0';
+        this._elim.style.transform = 'translate(-50%,0) scale(0.92)';
+      }
+    }
 
     // damage vignette
     this._hurtT -= dt;
