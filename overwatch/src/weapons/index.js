@@ -78,6 +78,8 @@ export class WeaponSystem {
     this._k = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0 };
     this._sway = { x: 0, y: 0, tx: 0, ty: 0 };
     this._bobPhase = 0;
+    this._sprintT = 0;
+    this._strafeRoll = 0;
 
     // scratch vectors (no per-frame allocation)
     this._dir = new THREE.Vector3();
@@ -886,19 +888,27 @@ export class WeaponSystem {
       insp = Math.sin(t * Math.PI);
     }
 
+    // sprint-tuck + strafe-tilt (snappy tactical-arcade weapon handling)
+    const wantSprint = p.sprinting && ads < 0.25 && !this.reloading && !this.drawing && this._inspectT < 0 ? 1 : 0;
+    this._sprintT += (wantSprint - this._sprintT) * Math.min(1, dt * 11);
+    const strafeIn = (ctx.input.isDown('right') ? -1 : 0) + (ctx.input.isDown('left') ? 1 : 0);
+    this._strafeRoll += (strafeIn - this._strafeRoll) * Math.min(1, dt * 12);
+    const sp = this._sprintT;
+    const tilt = this._strafeRoll * 0.055 * (1 - ads * 0.72);
+
     // compose the pose
     const pos = this._tmp;
     pos.lerpVectors(pose.rest, pose.ads, ads);
-    pos.x += bobX + this._sway.x * 0.012 - this._k.z * 2.4 + insp * -0.1;
-    pos.y += bobY + this._sway.y * 0.012 + dip + insp * 0.02;
-    pos.z += this._k.z * 2.0 + this._sway.x * 0.01;
+    pos.x += bobX + this._sway.x * 0.012 - this._k.z * 2.4 + insp * -0.1 - sp * 0.055;
+    pos.y += bobY + this._sway.y * 0.012 + dip + insp * 0.02 - sp * 0.032;
+    pos.z += this._k.z * 2.0 + this._sway.x * 0.01 + sp * 0.02;
     this._root.position.copy(pos);
 
     const rot = this._e;
     rot.set(
-      REST_ROT.x + (ADS_ROT.x - REST_ROT.x) * ads + this._k.x * 1.1 + rotX + insp * 0.14,
-      REST_ROT.y + (ADS_ROT.y - REST_ROT.y) * ads + this._k.y * 1.1 + insp * 0.7,
-      REST_ROT.z + (ADS_ROT.z - REST_ROT.z) * ads + this._sway.x * 0.6 + insp * -0.12,
+      REST_ROT.x + (ADS_ROT.x - REST_ROT.x) * ads + this._k.x * 1.1 + rotX + insp * 0.14 - sp * 0.15,
+      REST_ROT.y + (ADS_ROT.y - REST_ROT.y) * ads + this._k.y * 1.1 + insp * 0.7 + sp * 0.36,
+      REST_ROT.z + (ADS_ROT.z - REST_ROT.z) * ads + this._sway.x * 0.6 + insp * -0.12 + tilt - sp * 0.08,
     );
     this._root.rotation.copy(rot);
   }
