@@ -22,6 +22,7 @@ export class AudioSystem {
     this.ac = null;
     this.master = null;
     this._noiseBuf = null;
+    this._noiseSeq = 0;
     this._subs = [];
 
     // build the audio context lazily on first user gesture (autoplay policy)
@@ -63,7 +64,7 @@ export class AudioSystem {
   _wire() {
     const e = this.ctx.events;
     this._subs.push(
-      e.on('weapon:fire', (p) => this.gunshot(p && p.origin ? p.origin : null)),
+      e.on('weapon:fire', (p) => this.gunshot(p && p.origin ? p.origin : null, p && p.weapon ? p.weapon : 'rifle')),
       e.on('weapon:reload', (p) => this.reload(p.phase)),
       e.on('weapon:shell', (p) => this.shell(p.position)),
       e.on('bullet:impact', (p) => this.impact(p.surface, p.point)),
@@ -106,6 +107,21 @@ export class AudioSystem {
     o.stop(t + dur + 0.02);
   }
 
+  _sweepTone(freqStart, freqEnd, dur, type = 'sine', vol = 0.3, when = 0) {
+    if (!this.ac) return;
+    const t = this.ac.currentTime + when;
+    const o = this.ac.createOscillator();
+    const g = this.ac.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freqStart, t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), t + dur);
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(this.master);
+    o.start(t);
+    o.stop(t + dur + 0.02);
+  }
+
   _noise(dur, vol = 0.3, filterFreq = 1200, q = 1, when = 0, pan = 0) {
     if (!this.ac || !this._noiseBuf) return;
     const t = this.ac.currentTime + when;
@@ -127,22 +143,53 @@ export class AudioSystem {
     } else {
       g.connect(this.master);
     }
-    src.start(t, Math.random() * 0.5); // offset into the noise buffer
+    const offset = ((this._noiseSeq++ * 0.137) % 0.5);
+    src.start(t, offset);
     src.stop(t + dur + 0.02);
   }
 
   // --- cues ---
 
-  gunshot(origin) {
+  gunshot(origin, weapon = 'rifle') {
     if (!this.ac) return;
-    const s = this._spatial(origin || this.ctx.camera.getWorldPosition(new THREE.Vector3()));
-    // close/self shot is loud and centered; distant shots are panned + faint
-    const dist = origin ? this._spatial(origin).gain : 1;
+    const s = this._spatial(origin || this.ctx.camera.getWorldPosition(_pos));
+    const dist = origin ? s.gain : 1;
     const vol = Math.max(0.35, dist);
-    this._noise(0.09, vol * 0.5, 900, 0.8, 0, s.pan);
-    this._tone(110, 0.12, 'sine', vol * 0.4);
-    this._noise(0.03, vol * 0.3, 3200, 2, 0, s.pan);
-    this._tone(180, 0.06, 'triangle', vol * 0.2);
+
+    if (weapon === 'sniper') {
+      // Deep sub-bass thump + chest-punch transient
+      this._sweepTone(145, 34, 0.22, 'sine', vol * 0.72);
+      this._sweepTone(95, 28, 0.28, 'triangle', vol * 0.38);
+      // Supersonic crack + cavernous low-mid boom
+      this._noise(0.05, vol * 0.55, 3800, 1.4, 0, s.pan);
+      this._noise(0.24, vol * 0.6, 520, 0.65, 0.005, s.pan);
+      this._noise(0.38, vol * 0.28, 280, 0.5, 0.04, s.pan);
+      // Crisp mechanical bolt-action tail (unlock, slide back, chamber lock)
+      this._noise(0.028, vol * 0.22, 4200, 4.5, 0.18, s.pan);
+      this._tone(2450, 0.022, 'triangle', vol * 0.14, 0.18);
+      this._noise(0.035, vol * 0.26, 3100, 3.8, 0.26, s.pan);
+      this._tone(1850, 0.03, 'square', vol * 0.1, 0.265);
+      this._noise(0.022, vol * 0.2, 4800, 5.0, 0.33, s.pan);
+    } else if (weapon === 'pistol') {
+      // Heavy Pistol: deep sub-bass thump + sharp snap + crisp slide tail
+      this._sweepTone(135, 38, 0.14, 'sine', vol * 0.64);
+      this._sweepTone(190, 55, 0.08, 'triangle', vol * 0.32);
+      this._noise(0.035, vol * 0.52, 3400, 1.8, 0, s.pan);
+      this._noise(0.11, vol * 0.48, 760, 0.75, 0.004, s.pan);
+      // Crisp mechanical slide-return clack tail
+      this._noise(0.024, vol * 0.22, 4100, 4.2, 0.055, s.pan);
+      this._tone(2200, 0.02, 'triangle', vol * 0.14, 0.058);
+      this._noise(0.02, vol * 0.18, 3200, 3.5, 0.095, s.pan);
+    } else {
+      // Rifle: punchy sub-bass thump + crisp crack + BCG mechanical tail
+      this._sweepTone(120, 44, 0.12, 'sine', vol * 0.5);
+      this._noise(0.09, vol * 0.5, 900, 0.8, 0, s.pan);
+      this._noise(0.03, vol * 0.34, 3400, 2.0, 0, s.pan);
+      this._tone(180, 0.06, 'triangle', vol * 0.22);
+      // Crisp BCG clack tail
+      this._noise(0.018, vol * 0.16, 3900, 4.0, 0.035, s.pan);
+      this._tone(2100, 0.016, 'triangle', vol * 0.1, 0.036);
+    }
   }
 
   reload(phase) {
