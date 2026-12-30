@@ -188,8 +188,24 @@ export class WeaponSystem {
     // rear sight
     this._box(0.02, 0.035, 0.06, this._matDark, 0, 0.07, 0.05);
     // stock
-    this._box(0.06, 0.075, 0.2, this._matHandguard, 0, 0.0, 0.22);
-    this._box(0.055, 0.05, 0.08, this._matDark, 0, -0.01, 0.32);
+    this._stockGroup = new THREE.Group();
+    const s1 = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.075, 0.2), this._matHandguard);
+    s1.position.set(0, 0.0, 0.22);
+    const s2 = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.05, 0.08), this._matDark);
+    s2.position.set(0, -0.01, 0.32);
+    this._stockGroup.add(s1, s2);
+    g.add(this._stockGroup);
+    // sniper scope attachment (shown when sniper is selected)
+    this._scopeGroup = new THREE.Group();
+    const scopeTube = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.22, 12), this._matDark);
+    scopeTube.rotation.x = Math.PI / 2;
+    scopeTube.position.set(0, 0.085, -0.02);
+    const scopeBell = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.019, 0.05, 12), this._matDark);
+    scopeBell.rotation.x = Math.PI / 2;
+    scopeBell.position.set(0, 0.085, -0.14);
+    this._scopeGroup.add(scopeTube, scopeBell);
+    this._scopeGroup.visible = false;
+    g.add(this._scopeGroup);
     // pistol grip (angled)
     const grip = this._box(0.045, 0.09, 0.05, this._matGrip, 0, -0.07, 0.08);
     grip.rotation.x = -0.28;
@@ -363,7 +379,10 @@ export class WeaponSystem {
     this._flash.scale.set(0.22, 0.22, 1);
     this._root.add(this._flash);
 
-    this._flashLight = new THREE.PointLight(0xffb060, 0, 6, 2);
+    const tod = this.ctx.config.timeOfDay;
+    const flashColor = tod === 'night' ? 0xff9a3c : tod === 'golden' ? 0xffbe6b : 0xffb060;
+    const flashRange = tod === 'night' ? 10 : 7;
+    this._flashLight = new THREE.PointLight(flashColor, 0, flashRange, 2);
     this._flashLight.position.set(0, 0.02, -0.55);
     this._root.add(this._flashLight);
   }
@@ -541,12 +560,14 @@ export class WeaponSystem {
     this.player.addShake(0.28);
     this.player.addFovPunch(0.5);
 
-    // muzzle flash (seeded scale)
-    this._flashT = 0.05;
-    this._flash.material.opacity = 0.95;
+    // muzzle flash (seeded scale, time-of-day aware intensity)
+    const tod = this.ctx.config.timeOfDay;
+    const todMult = tod === 'night' ? 1.85 : tod === 'golden' ? 1.15 : 1.0;
+    this._flashT = 0.055;
+    this._flash.material.opacity = 0.96;
     const s = 0.18 + rng.nextFloat() * 0.12;
     this._flash.scale.set(s, s, 1);
-    this._flashLight.intensity = 60 + rng.nextFloat() * 40;
+    this._flashLight.intensity = (60 + rng.nextFloat() * 40) * todMult;
 
     // ballistics: ray with drop, surface-tagged hits
     const hit = this._trace(origin, dir);
@@ -566,6 +587,8 @@ export class WeaponSystem {
     const up = this._up.set(0, 1, 0).applyQuaternion(this.ctx.camera.quaternion);
     const right = this._right.set(1, 0, 0).applyQuaternion(this.ctx.camera.quaternion);
     this.ctx.events.emit('weapon:shell', {
+      weapon: def.id,
+      timeOfDay: tod,
       position: {
         x: origin.x + up.x * 0.02,
         y: origin.y + up.y * 0.02,

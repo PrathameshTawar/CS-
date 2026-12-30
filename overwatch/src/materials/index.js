@@ -142,19 +142,26 @@ function linstep(a, b, v) {
 const SURFACES = {
   concrete: {
     seed: 11,
-    heightRange: 0.045,
-    normalStrength: 3.2,
-    baseRough: 0.92,
+    heightRange: 0.055,
+    normalStrength: 4.1,
+    baseRough: 0.88,
     height(u, v, s0) {
       const s = 0x15a0 + s0;
-      let h = fbm(u, v, s, 5) * 0.55 + ridged(u, v, s + 7, 3) * 0.12;
+      let h = fbm(u, v, s, 5) * 0.52 + ridged(u, v, s + 7, 3) * 0.14;
+      // fine aggregate micro-pitting
+      h += (fbm(u * 14, v * 14, s + 73, 3) - 0.5) * 0.08;
       // formwork panel seams
       const px = Math.abs(((u * 4) % 1) - 0.5);
       const py = Math.abs(((v * 4) % 1) - 0.5);
-      h += Math.pow(Math.max(px, py) - 0.47, 2) * 1.6;
+      h += Math.pow(Math.max(px, py) - 0.47, 2) * 1.8;
+      // subtle tie-rod form dimples inside panels
+      const tx = Math.abs(((u * 4 + 0.25) % 1) - 0.5);
+      const ty = Math.abs(((v * 4 + 0.25) % 1) - 0.5);
+      const td = Math.hypot(tx, ty);
+      if (td < 0.055) h -= (1 - td / 0.055) * 0.16;
       // sparse cracks
       const crackField = fbm(u + 5, v, s + 9, 2);
-      h -= ridged(u * 3 + 0.31, v * 3, s + 31, 2) * (crackField > 0.62 ? 1 : 0) * 0.3;
+      h -= ridged(u * 3 + 0.31, v * 3, s + 31, 2) * (crackField > 0.62 ? 1 : 0) * 0.34;
       // pour-line stains
       h += (fbm(u, v, s + 13, 3) - 0.5) * 0.18;
       return h;
@@ -186,7 +193,9 @@ const SURFACES = {
     },
     roughness(u, v, h, c, s0) {
       const s = 0x15a0 + s0;
-      return clamp01(0.88 + fbm(u * 6, v * 6, s + 55, 3) * 0.1 + clamp01(c * 2) * 0.06);
+      const wet = fbm(u * 5, v * 5, s + 33, 3) > 0.72 ? 1 : 0;
+      const micro = fbm(u * 10, v * 10, s + 55, 3);
+      return clamp01(0.76 + micro * 0.16 + clamp01(c * 2.5) * 0.08 - wet * 0.28);
     },
     metal() {
       return 0;
@@ -324,17 +333,19 @@ const SURFACES = {
 
   paintedMetal: {
     seed: 55,
-    heightRange: 0.035,
-    normalStrength: 3.4,
-    baseRough: 0.42,
+    heightRange: 0.04,
+    normalStrength: 4.2,
+    baseRough: 0.4,
     height(u, v, s0) {
       const s = 0x5b5 + s0;
       let h = fbm(u * 3, v * 3, s, 3) * 0.25;
       const px = Math.abs(((u * 3) % 1) - 0.5);
       const py = Math.abs(((v * 2) % 1) - 0.5);
-      h += Math.pow(Math.max(px, py) - 0.47, 2) * 1.2;
+      h += Math.pow(Math.max(px, py) - 0.47, 2) * 1.25;
       h += (fbm(u * 6 + 3, v * 6, s + 17, 3) - 0.5) * 0.5;
-      h += ridged(u * 8, v * 8, s + 31, 2) * 0.3;
+      h += ridged(u * 8, v * 8, s + 31, 2) * 0.34;
+      // directional brushed-metal micro-grain
+      h += (fbm(u * 24, v * 4, s + 67, 2) - 0.5) * 0.07;
       return h;
     },
     albedo(u, v, h, c, s0) {
@@ -357,7 +368,9 @@ const SURFACES = {
     roughness(u, v, h, c, s0) {
       const s = 0x5b5 + s0;
       const scratch = ridged(u * 8, v * 8, s + 31, 2) > 0.72 ? 1 : 0;
-      return clamp01(0.34 + fbm(u * 6, v * 6, s + 53, 3) * 0.16 + scratch * 0.3 + clamp01(c * 3) * 0.1);
+      const edgeWear = clamp01(-c * 6);
+      const micro = fbm(u * 12, v * 6, s + 53, 3);
+      return clamp01(0.28 + micro * 0.22 - scratch * 0.08 - edgeWear * 0.1 + clamp01(c * 3) * 0.14);
     },
     metal(u, v, c, s0) {
       const s = 0x5b5 + s0;
@@ -368,14 +381,16 @@ const SURFACES = {
 
   rustedMetal: {
     seed: 66,
-    heightRange: 0.05,
-    normalStrength: 4.0,
+    heightRange: 0.058,
+    normalStrength: 4.8,
     baseRough: 0.68,
     height(u, v, s0) {
       const s = 0x6b6 + s0;
-      let h = fbm(u * 3, v * 3, s, 4) * 0.5;
+      let h = fbm(u * 3, v * 3, s, 4) * 0.48;
       h += (valueNoise(u * 2 + 1, v * 2, 2, s + 9) - 0.5) * 0.35;
-      h += ridged(u * 5, v * 5, s + 19, 2) * 0.3;
+      h += ridged(u * 5, v * 5, s + 19, 2) * 0.32;
+      // corrosion pitting micro-detail
+      h -= ridged(u * 12, v * 12, s + 23, 2) * 0.14;
       return h;
     },
     albedo(u, v, h, c, s0) {
@@ -393,7 +408,7 @@ const SURFACES = {
     roughness(u, v, h, c, s0) {
       const s = 0x6b6 + s0;
       const rust = clamp01(fbm(u * 3, v * 3, s + 31, 4) - 0.42) * 1.6;
-      return clamp01(0.4 + fbm(u * 7, v * 7, s + 41, 3) * 0.2 + rust * 0.45);
+      return clamp01(0.32 + fbm(u * 9, v * 9, s + 41, 3) * 0.22 + rust * 0.52);
     },
     metal(u, v, c, s0) {
       const s = 0x6b6 + s0;

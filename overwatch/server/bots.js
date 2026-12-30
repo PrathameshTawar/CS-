@@ -451,4 +451,3 @@ export function chooseSite(sites, rng) {
   };
   return { site: name, spot };
 }
-

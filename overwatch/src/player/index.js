@@ -36,9 +36,17 @@ export class PlayerSystem {
     this.adsFov = 52; // the held weapon's aiming field of view
     this.lastAim = { dx: 0, dy: 0 };
     this._shake = 0;
+    this._shakeTime = 0;
     this._recoilPitch = 0;
     this._recoilYaw = 0;
+    this._kickPitch = 0;
+    this._kickYaw = 0;
+    this._kickRoll = 0;
+    this._kickVPitch = 0;
+    this._kickVYaw = 0;
+    this._kickVRoll = 0;
     this._fovPunch = 0;
+    this._fovPunchVel = 0;
     this._bobPhase = 0;
     this._stepAcc = 0;
     this._stateT = 0;
@@ -199,12 +207,29 @@ export class PlayerSystem {
     const leanTarget = leanIn * (this.ads < 0.4 ? 1 : 0.2);
     this.lean += (leanTarget - this.lean) * Math.min(1, dt * 10);
 
-    // recoil / shake / fov-punch decay
-    const decay = Math.exp(-dt * 7);
+    // recoil / kick / shake / fov-punch decay
+    const decay = Math.exp(-dt * 8);
     this._recoilPitch *= decay;
     this._recoilYaw *= decay;
-    this._shake = Math.max(0, this._shake - dt * 1.6);
-    this._fovPunch = Math.max(0, this._fovPunch - dt * 3.2);
+
+    // second-order spring camera kick (snappy impulse, smooth return)
+    const kKick = 190;
+    const cKick = 20;
+    this._kickVPitch += (-kKick * this._kickPitch - cKick * this._kickVPitch) * dt;
+    this._kickPitch += this._kickVPitch * dt;
+    this._kickVYaw += (-kKick * this._kickYaw - cKick * this._kickVYaw) * dt;
+    this._kickYaw += this._kickVYaw * dt;
+    this._kickVRoll += (-kKick * this._kickRoll - cKick * this._kickVRoll) * dt;
+    this._kickRoll += this._kickVRoll * dt;
+
+    this._shake = Math.max(0, this._shake - dt * 2.4);
+    this._shakeTime += dt;
+
+    // dynamic FOV punch spring
+    const kFov = 140;
+    const cFov = 16;
+    this._fovPunchVel += (-kFov * this._fovPunch - cFov * this._fovPunchVel) * dt;
+    this._fovPunch += this._fovPunchVel * dt;
     // landing dip: a stiff, damped spring pulled back to 0
     this._dipV -= (this._dip * 140 + this._dipV * 18) * Math.min(dt, 0.05);
     this._dip = Math.max(0, this._dip + this._dipV * Math.min(dt, 0.05));
@@ -218,16 +243,21 @@ export class PlayerSystem {
     const bobY = Math.abs(Math.sin(this._bobPhase)) * 0.014 * bobAmp;
     const bobRoll = Math.sin(this._bobPhase) * 0.004 * bobAmp;
 
-    // camera shake (seeded; only draw when active so the rng fork stays quiet)
+    // camera shake (seeded + multi-freq; only draw when active so rng stays quiet)
     const shA = this._shake;
-    const shP = shA > 0.001 ? (this.rng.nextFloat() * 2 - 1) * 0.012 * shA : 0;
-    const shY = shA > 0.001 ? (this.rng.nextFloat() * 2 - 1) * 0.012 * shA : 0;
+    const shP = shA > 0.001
+      ? ((this.rng.nextFloat() * 2 - 1) * 0.012 + Math.sin(this._shakeTime * 55) * 0.006) * shA
+      : 0;
+    const shY = shA > 0.001
+      ? ((this.rng.nextFloat() * 2 - 1) * 0.012 + Math.cos(this._shakeTime * 47) * 0.006) * shA
+      : 0;
+    const shR = shA > 0.001 ? Math.sin(this._shakeTime * 63) * 0.008 * shA : 0;
 
     // compose camera orientation (YXZ, matching flycam conventions)
     this._e.set(
-      this.pitch + this._recoilPitch + shP + bobY * 0.6,
-      this.yaw + this._recoilYaw + shY,
-      this.lean * 0.05 + bobRoll,
+      this.pitch + this._recoilPitch + this._kickPitch + shP + bobY * 0.6,
+      this.yaw + this._recoilYaw + this._kickYaw + shY,
+      this.lean * 0.05 + this._kickRoll + shR + bobRoll,
       'YXZ',
     );
     this.camera.quaternion.setFromEuler(this._e);
@@ -240,7 +270,7 @@ export class PlayerSystem {
       this.pos.z + this._right.z * this.lean * 0.11,
     );
 
-    // FOV: base + sprint kick + punch, minus ADS zoom (weapons drive ads)
+    // FOV: base + sprint kick + dynamic punch, minus ADS zoom (weapons drive ads)
     const base = ctx.config.fov;
     const target = base + (this.sprinting ? 4 : 0) + this._fovPunch * 3 - this.ads * (base - this.adsFov);
     const fov = this.camera.fov + (target - this.camera.fov) * Math.min(1, dt * 10);
@@ -252,17 +282,20 @@ export class PlayerSystem {
 
   // ---- public API for weapons / fx ----
 
-  applyRecoil(pitch, yaw) {
+  applyRecoil(pitch, yaw, roll = 0) {
     this._recoilPitch += pitch;
     this._recoilYaw += yaw;
+    this._kickVPitch += pitch * 14;
+    this._kickVYaw += yaw * 12;
+    this._kickVRoll += roll * 16;
   }
 
   addShake(amount) {
-    this._shake = Math.min(1.5, this._shake + amount);
+    this._shake = Math.min(1.8, this._shake + amount);
   }
 
   addFovPunch(amount) {
-    this._fovPunch += amount;
+    this._fovPunchVel += amount * 14;
   }
 
   // `fov`: the held weapon's aiming field of view (shared/weapons.js)

@@ -22,6 +22,7 @@ export class AudioSystem {
     this.ac = null;
     this.master = null;
     this._noiseBuf = null;
+    this._noiseSeq = 0;
     this._subs = [];
 
     // build the audio context lazily on first user gesture (autoplay policy)
@@ -117,6 +118,21 @@ export class AudioSystem {
     o.stop(t + dur + 0.02);
   }
 
+  _sweepTone(freqStart, freqEnd, dur, type = 'sine', vol = 0.3, when = 0) {
+    if (!this.ac) return;
+    const t = this.ac.currentTime + when;
+    const o = this.ac.createOscillator();
+    const g = this.ac.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freqStart, t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), t + dur);
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(this.master);
+    o.start(t);
+    o.stop(t + dur + 0.02);
+  }
+
   _noise(dur, vol = 0.3, filterFreq = 1200, q = 1, when = 0, pan = 0) {
     if (!this.ac || !this._noiseBuf) return;
     const t = this.ac.currentTime + when;
@@ -138,7 +154,8 @@ export class AudioSystem {
     } else {
       g.connect(this.master);
     }
-    src.start(t, Math.random() * 0.5); // offset into the noise buffer
+    const offset = ((this._noiseSeq++ * 0.137) % 0.5);
+    src.start(t, offset);
     src.stop(t + dur + 0.02);
   }
 

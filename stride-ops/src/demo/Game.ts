@@ -945,6 +945,10 @@ export class DemoGame implements GameUIHost, GameAIHost {
     if (!this.squads) return;
     this.squadCommander = new SquadCommander(this.bus, this.squads, {
       getDifficulty: () => this.difficulty,
+      getAggressionMultiplier: () => this.director?.getPacingProfile().aggressionMultiplier ?? 1,
+      onThrowGrenade: (type, origin, aim, sourceId) => {
+        this.grenades?.throwGrenade(type, origin, aim, sourceId);
+      },
     });
     // T4.6: a 'reinforce' order schedules a Director support-squad spawn that
     // fires after an 8s delay (R33.3, SQUAD_REINFORCE_DELAY). The scheduler's

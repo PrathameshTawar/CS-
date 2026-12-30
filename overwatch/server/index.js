@@ -220,9 +220,11 @@ export async function startServer({
   const send = (ws, msg) => {
     if (ws.readyState === ws.OPEN) ws.send(encode(msg));
   };
-  const reject = (ws, code, message) => {
-    send(ws, { t: 'error', code, message });
-    ws.close(1008, code);
+  const reject = (client, code, message) => {
+    if (client.rejected) return;
+    client.rejected = true;
+    send(client.ws, { t: 'error', code, message });
+    client.ws.close(1008, code);
   };
   // The player leaves the room now (the room goes when it's empty).
   const remove = (room, player, why) => {
@@ -236,16 +238,17 @@ export async function startServer({
   // Drops a client for good: no coming back as the same player.
   const kick = (client, code, message) => {
     client.kicked = true;
-    reject(client.ws, code, message);
+    reject(client, code, message);
   };
 
   wss.on('connection', (ws) => {
-    const client = { ws, room: null, player: null, window: 0, count: 0, alive: true };
+    const client = { ws, room: null, player: null, window: 0, count: 0, rejected: false, alive: true };
     ws.on('pong', () => (client.alive = true));
     clients.add(client);
-    const helloTimer = setTimeout(() => !client.player && reject(ws, 'timeout', 'no hello'), HELLO_TIMEOUT_MS);
+    const helloTimer = setTimeout(() => !client.player && reject(client, 'timeout', 'no hello'), HELLO_TIMEOUT_MS);
 
     ws.on('message', (data, isBinary) => {
+      if (client.rejected) return;
       // flood guard
       const now = Date.now();
       if (now - client.window >= 1000) {
@@ -255,11 +258,11 @@ export async function startServer({
       if (++client.count > MAX_MESSAGES_PER_SECOND) return kick(client, 'flood', 'too many messages');
 
       const msg = isBinary ? null : decode(data.toString());
-      if (!msg) return reject(ws, 'bad-message', 'malformed message');
+      if (!msg) return reject(client, 'bad-message', 'malformed message');
 
       if (!client.player) {
-        if (msg.t !== 'hello') return reject(ws, 'bad-message', 'expected hello');
-        if (msg.v !== PROTOCOL_VERSION) return reject(ws, 'version', `server speaks protocol ${PROTOCOL_VERSION}`);
+        if (msg.t !== 'hello') return reject(client, 'bad-message', 'expected hello');
+        if (msg.v !== PROTOCOL_VERSION) return reject(client, 'version', `server speaks protocol ${PROTOCOL_VERSION}`);
         const roomName = cleanLabel(msg.room, 'public', 24);
         let room = rooms.get(roomName);
         // back after a dropped connection: the same player, where they were
@@ -285,7 +288,7 @@ export async function startServer({
           return;
         }
         if (!room) {
-          if (rooms.size >= MAX_ROOMS) return reject(ws, 'busy', 'server is full');
+          if (rooms.size >= MAX_ROOMS) return reject(client, 'busy', 'server is full');
           // the hello that creates a room picks its mode and map
           // team and bomb rooms default to arena; dm rooms to plaza (unless requested)
           // Bomb Defusal needs a map with bomb sites; on the plaza it's team elimination
@@ -298,7 +301,7 @@ export async function startServer({
           rooms.set(roomName, room);
         }
         const player = room.join(playerName(msg.name)); // no slurs, no "BOT ..." impersonation
-        if (!player) return reject(ws, 'room-full', `room "${roomName}" is full`);
+        if (!player) return reject(client, 'room-full', `room "${roomName}" is full`);
         room.balanceBots();
         clearTimeout(helloTimer);
         player.token = randomBytes(12).toString('hex');
