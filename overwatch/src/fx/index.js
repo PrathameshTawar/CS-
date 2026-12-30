@@ -161,6 +161,24 @@ export class FxSystem {
       blending: THREE.NormalBlending,
       opacity: 0.35,
     });
+    // swirling smoke grenade pool (vortex curl + buoyant expansion)
+    const swirlMax = Math.min(q.particleBudget ?? 1024, 900);
+    this._swirlSmoke = new ParticlePool(swirlMax, {
+      size: 1.85,
+      map: glow,
+      blending: THREE.NormalBlending,
+      opacity: 0.52,
+    });
+    this._swirlCx = new Float32Array(swirlMax);
+    this._swirlCz = new Float32Array(swirlMax);
+    this._swirlSpin = new Float32Array(swirlMax);
+    this._swirlClouds = [];
+    for (let i = 0; i < 6; i++) {
+      this._swirlClouds.push({ x: 0, y: 0, z: 0, life: 0, radius: 3.2, emitAcc: 0, active: false });
+    }
+    this._swirlCloudHead = 0;
+    this._swirlFwd = new THREE.Vector3();
+    this._swirlPos = new THREE.Vector3();
     // blood: dark red burst with gravity on flesh impacts / deaths
     this._blood = new ParticlePool(1400, {
       size: 0.09,
@@ -171,6 +189,7 @@ export class FxSystem {
     this.scene.add(this._sparks.points);
     this.scene.add(this._dust.points);
     this.scene.add(this._smoke.points);
+    this.scene.add(this._swirlSmoke.points);
     this.scene.add(this._blood.points);
 
     // tracers: a pool of additive line segments
@@ -244,6 +263,15 @@ export class FxSystem {
     this._tmp = new THREE.Vector3();
     this._sx = new THREE.Vector3();
 
+    // preallocated world-space muzzle flash light (time-of-day aware)
+    const tod = ctx.config.timeOfDay;
+    const muzzleColor = tod === 'night' ? 0xff9a3c : tod === 'golden' ? 0xffc06b : 0xffb366;
+    const muzzleRange = tod === 'night' ? 12 : 8;
+    this._muzzleLight = new THREE.PointLight(muzzleColor, 0, muzzleRange, 2);
+    this.scene.add(this._muzzleLight);
+    this._muzzleLightT = 0;
+    this._muzzleLightMax = 0.06;
+
     // event wiring
     const e = ctx.events;
     this._subs.push(e.on('bullet:impact', (p) => this._onImpact(p)));
@@ -253,6 +281,49 @@ export class FxSystem {
     this._subs.push(e.on('player:land', (p) => this._onLand(p)));
     this._subs.push(e.on('weapon:fire', (p) => this._onMuzzleSmoke(p)));
     this._subs.push(e.on('actor:death', (p) => this._onDeath(p)));
+    this._subs.push(e.on('smoke:grenade', (p) => this._onSmokeGrenade(p)));
+  }
+
+  _onSmokeGrenade(p) {
+    if (!p || !p.position) return;
+    const c = this._swirlClouds[this._swirlCloudHead];
+    this._swirlCloudHead = (this._swirlCloudHead + 1) % this._swirlClouds.length;
+    c.x = p.position.x;
+    c.y = p.position.y;
+    c.z = p.position.z;
+    c.life = p.duration ?? 12;
+    c.radius = p.radius ?? 3.2;
+    c.emitAcc = 0;
+    c.active = true;
+    // initial burst of swirling puffs
+    this._emitSwirlRing(c, 22);
+  }
+
+  _emitSwirlRing(c, count) {
+    const rng = this.rng;
+    const tod = this.ctx.config.timeOfDay;
+    const isNight = tod === 'night';
+    const isGolden = tod === 'golden';
+    const rCol = isGolden ? 0.82 : isNight ? 0.36 : 0.72;
+    const gCol = isGolden ? 0.76 : isNight ? 0.38 : 0.72;
+    const bCol = isGolden ? 0.68 : isNight ? 0.44 : 0.74;
+    for (let i = 0; i < count; i++) {
+      const a = rng.nextFloat() * Math.PI * 2;
+      const rad = (0.25 + rng.nextFloat() * 0.85) * c.radius;
+      const px = c.x + Math.cos(a) * rad;
+      const pz = c.z + Math.sin(a) * rad;
+      const py = c.y + 0.35 + rng.nextFloat() * 1.4;
+      const idx = this._swirlSmoke.head;
+      this._swirlCx[idx] = c.x;
+      this._swirlCz[idx] = c.z;
+      this._swirlSpin[idx] = (rng.nextFloat() > 0.5 ? 1 : -1) * (1.1 + rng.nextFloat() * 1.4);
+      this._swirlSmoke.spawn(
+        px, py, pz,
+        -Math.sin(a) * 0.65, 0.35 + rng.nextFloat() * 0.45, Math.cos(a) * 0.65,
+        1.4 + rng.nextFloat() * 1.1,
+        rCol, gCol, bCol, -0.18,
+      );
+    }
   }
 
   // ---- event handlers ----
@@ -309,6 +380,9 @@ export class FxSystem {
   }
 
   _onShell(p) {
+    const tod = (p && p.timeOfDay) || this.ctx.config.timeOfDay;
+    const isNight = tod === 'night';
+    const isGolden = tod === 'golden';
     const s = this._shells[this._shHead];
     this._shHead = (this._shHead + 1) % this._shells.length;
     s.mesh.position.set(p.position.x, p.position.y, p.position.z);
@@ -321,6 +395,34 @@ export class FxSystem {
     s.active = true;
     s.mesh.visible = true;
     s.mat.opacity = 1;
+    s.mat.color.setHex(isGolden ? 0xe8b24e : isNight ? 0xd8a24a : 0xd8a24a);
+    s.mat.emissive.setHex(isNight ? 0x3b2106 : isGolden ? 0x1a0e02 : 0x000000);
+    s.mat.emissiveIntensity = isNight ? 0.85 : isGolden ? 0.35 : 0;
+
+    // shell-ejection port particles matched to time-of-day lighting
+    const rng = this.rng;
+    for (let i = 0; i < 3; i++) {
+      this._sparks.spawn(
+        p.position.x, p.position.y, p.position.z,
+        p.velocity.x * (0.4 + rng.nextFloat() * 0.4) + (rng.nextFloat() - 0.5) * 0.4,
+        p.velocity.y * 0.35 + rng.nextFloat() * 0.3,
+        p.velocity.z * (0.4 + rng.nextFloat() * 0.4) + (rng.nextFloat() - 0.5) * 0.4,
+        0.12 + rng.nextFloat() * 0.1,
+        isNight ? 1.0 : 0.95,
+        isNight ? 0.55 : isGolden ? 0.72 : 0.65,
+        isNight ? 0.18 : isGolden ? 0.28 : 0.25,
+        4.5,
+      );
+    }
+    this._smoke.spawn(
+      p.position.x, p.position.y, p.position.z,
+      p.velocity.x * 0.2, 0.35 + rng.nextFloat() * 0.2, p.velocity.z * 0.2,
+      0.35 + rng.nextFloat() * 0.2,
+      isGolden ? 0.55 : isNight ? 0.24 : 0.42,
+      isGolden ? 0.46 : isNight ? 0.24 : 0.4,
+      isGolden ? 0.36 : isNight ? 0.28 : 0.38,
+      0.2,
+    );
   }
 
   _onTracer(p) {
@@ -366,14 +468,31 @@ export class FxSystem {
 
   _onMuzzleSmoke(p) {
     if (!p || !p.origin) return;
+    const tod = p.timeOfDay || this.ctx.config.timeOfDay;
+    const isNight = tod === 'night';
+    const isGolden = tod === 'golden';
+    const isSniper = p.weapon === 'sniper';
+
+    // world-space muzzle flash light pulse
+    if (this._muzzleLight) {
+      this._muzzleLight.position.set(p.origin.x, p.origin.y, p.origin.z);
+      this._muzzleLight.color.setHex(isNight ? 0xff9a3c : isGolden ? 0xffc06b : 0xffb366);
+      const baseIntensity = isNight ? 46 : isGolden ? 24 : 18;
+      this._muzzleLight.intensity = baseIntensity * (isSniper ? 1.5 : 1.0);
+      this._muzzleLightT = this._muzzleLightMax;
+    }
+
     const rng = this.rng;
-    const n = 3;
+    const n = isSniper ? 5 : 3;
     for (let i = 0; i < n; i++) {
       this._smoke.spawn(
         p.origin.x, p.origin.y, p.origin.z,
         (rng.nextFloat() - 0.5) * 0.5, 0.5 + rng.nextFloat() * 0.4, (rng.nextFloat() - 0.5) * 0.5,
         0.5 + rng.nextFloat() * 0.3,
-        0.42, 0.4, 0.38, 0.6,
+        isGolden ? 0.52 : isNight ? 0.25 : 0.42,
+        isGolden ? 0.44 : isNight ? 0.24 : 0.4,
+        isGolden ? 0.34 : isNight ? 0.26 : 0.38,
+        0.6,
       );
     }
   }
@@ -425,7 +544,54 @@ export class FxSystem {
     d.active = true;
   }
 
-  update(dt) {
+  update(dt, ctx) {
+    if (ctx && !ctx.config.shot && ctx.input.justPressed('use')) {
+      ctx.camera.getWorldPosition(this._swirlPos);
+      ctx.camera.getWorldDirection(this._swirlFwd);
+      this._onSmokeGrenade({
+        position: {
+          x: this._swirlPos.x + this._swirlFwd.x * 5,
+          y: Math.max(0.2, this._swirlPos.y + this._swirlFwd.y * 5 - 1.2),
+          z: this._swirlPos.z + this._swirlFwd.z * 5,
+        },
+      });
+    }
+    // active smoke grenade emitters
+    for (const c of this._swirlClouds) {
+      if (!c.active) continue;
+      c.life -= dt;
+      if (c.life <= 0) {
+        c.active = false;
+        continue;
+      }
+      c.emitAcc += dt * 28;
+      const n = Math.floor(c.emitAcc);
+      if (n > 0) {
+        c.emitAcc -= n;
+        this._emitSwirlRing(c, Math.min(n, 6));
+      }
+    }
+    // apply tangential vortex swirl to active swirl-smoke particles
+    const sw = this._swirlSmoke;
+    for (let i = 0; i < sw.max; i++) {
+      if (!sw._active[i]) continue;
+      const p3 = i * 3;
+      const dx = sw._pos[p3] - this._swirlCx[i];
+      const dz = sw._pos[p3 + 2] - this._swirlCz[i];
+      const spin = this._swirlSpin[i];
+      sw._vel[p3] += (-dz * spin * 0.65 - sw._vel[p3] * 0.8) * dt;
+      sw._vel[p3 + 2] += (dx * spin * 0.65 - sw._vel[p3 + 2] * 0.8) * dt;
+    }
+    sw.update(dt);
+
+    if (this._muzzleLightT > 0) {
+      this._muzzleLightT -= dt;
+      if (this._muzzleLightT <= 0) {
+        this._muzzleLight.intensity = 0;
+      } else {
+        this._muzzleLight.intensity *= Math.exp(-dt * 42);
+      }
+    }
     this._sparks.update(dt);
     this._dust.update(dt);
     this._smoke.update(dt);
@@ -482,9 +648,11 @@ export class FxSystem {
   dispose() {
     for (const off of this._subs) off();
     this._subs.length = 0;
+    if (this._muzzleLight) this.scene.remove(this._muzzleLight);
     this.scene.remove(this._sparks.points);
     this.scene.remove(this._dust.points);
     this.scene.remove(this._smoke.points);
+    this.scene.remove(this._swirlSmoke.points);
     this.scene.remove(this._blood.points);
     this._sparks.points.geometry.dispose();
     this._sparks.points.material.dispose();
@@ -492,6 +660,8 @@ export class FxSystem {
     this._dust.points.material.dispose();
     this._smoke.points.geometry.dispose();
     this._smoke.points.material.dispose();
+    this._swirlSmoke.points.geometry.dispose();
+    this._swirlSmoke.points.material.dispose();
     this._blood.points.geometry.dispose();
     this._blood.points.material.dispose();
     for (const t of this._tracers) {
