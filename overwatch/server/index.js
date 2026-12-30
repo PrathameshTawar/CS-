@@ -44,35 +44,38 @@ export async function startServer({ port = 8787, host = '0.0.0.0', seed = 0x5eed
   const send = (ws, msg) => {
     if (ws.readyState === ws.OPEN) ws.send(encode(msg));
   };
-  const reject = (ws, code, message) => {
-    send(ws, { t: 'error', code, message });
-    ws.close(1008, code);
+  const reject = (client, code, message) => {
+    if (client.rejected) return;
+    client.rejected = true;
+    send(client.ws, { t: 'error', code, message });
+    client.ws.close(1008, code);
   };
 
   wss.on('connection', (ws) => {
-    const client = { ws, room: null, player: null, window: 0, count: 0 };
+    const client = { ws, room: null, player: null, window: 0, count: 0, rejected: false };
     clients.add(client);
-    const helloTimer = setTimeout(() => !client.player && reject(ws, 'timeout', 'no hello'), HELLO_TIMEOUT_MS);
+    const helloTimer = setTimeout(() => !client.player && reject(client, 'timeout', 'no hello'), HELLO_TIMEOUT_MS);
 
     ws.on('message', (data, isBinary) => {
+      if (client.rejected) return;
       // flood guard
       const now = Date.now();
       if (now - client.window >= 1000) {
         client.window = now;
         client.count = 0;
       }
-      if (++client.count > MAX_MESSAGES_PER_SECOND) return reject(ws, 'flood', 'too many messages');
+      if (++client.count > MAX_MESSAGES_PER_SECOND) return reject(client, 'flood', 'too many messages');
 
       const msg = isBinary ? null : decode(data.toString());
-      if (!msg) return reject(ws, 'bad-message', 'malformed message');
+      if (!msg) return reject(client, 'bad-message', 'malformed message');
 
       if (!client.player) {
-        if (msg.t !== 'hello') return reject(ws, 'bad-message', 'expected hello');
-        if (msg.v !== PROTOCOL_VERSION) return reject(ws, 'version', `server speaks protocol ${PROTOCOL_VERSION}`);
+        if (msg.t !== 'hello') return reject(client, 'bad-message', 'expected hello');
+        if (msg.v !== PROTOCOL_VERSION) return reject(client, 'version', `server speaks protocol ${PROTOCOL_VERSION}`);
         const roomName = cleanLabel(msg.room, 'public', 24);
         let room = rooms.get(roomName);
         if (!room) {
-          if (rooms.size >= MAX_ROOMS) return reject(ws, 'busy', 'server is full');
+          if (rooms.size >= MAX_ROOMS) return reject(client, 'busy', 'server is full');
           // the hello that creates a room picks its mode and map
           // team rooms default to arena; dm rooms default to plaza (unless requested)
           const mode = msg.mode === 'dm' ? 'dm' : 'teams';
@@ -84,7 +87,7 @@ export async function startServer({ port = 8787, host = '0.0.0.0', seed = 0x5eed
           rooms.set(roomName, room);
         }
         const player = room.join(cleanLabel(msg.name, 'player', 16));
-        if (!player) return reject(ws, 'room-full', `room "${roomName}" is full`);
+        if (!player) return reject(client, 'room-full', `room "${roomName}" is full`);
         clearTimeout(helloTimer);
         client.room = room;
         client.player = player;
@@ -94,7 +97,7 @@ export async function startServer({ port = 8787, host = '0.0.0.0', seed = 0x5eed
       }
 
       if (msg.t === 'input') {
-        if (!client.room.receiveInputs(client.player.id, msg.i, msg.f, msg.r)) reject(ws, 'bad-input', 'malformed input');
+        if (!client.room.receiveInputs(client.player.id, msg.i, msg.f, msg.r)) reject(client, 'bad-input', 'malformed input');
       } else if (msg.t === 'ping') {
         send(ws, { t: 'pong', c: msg.c });
       }
