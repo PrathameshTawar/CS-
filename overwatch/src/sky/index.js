@@ -184,6 +184,86 @@ export class SkySystem {
 
     // exposure is part of the shared config the composite reads each frame
     ctx.config.exposure = t.exposure;
+
+    // --- volumetric-style dust motes in golden hour / sunlit shafts ---
+    this._dustMotes = null;
+    this._dustMat = null;
+    if (ctx.config.timeOfDay === 'golden' || ctx.config.timeOfDay === 'day') {
+      this._buildDustMotes(ctx);
+    }
+  }
+
+  _buildDustMotes(ctx) {
+    const rng = ctx.rng.fork(0xd057);
+    const budget = ctx.config.q.particleBudget ?? 1024;
+    const count = budget >= 2000 ? 320 : 180;
+    const pos = new Float32Array(count * 3);
+    const phase = new Float32Array(count);
+    const scale = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      pos[i * 3] = (rng.nextFloat() - 0.5) * 64;
+      pos[i * 3 + 1] = 0.6 + rng.nextFloat() * 14;
+      pos[i * 3 + 2] = (rng.nextFloat() - 0.5) * 64;
+      phase[i] = rng.nextFloat() * Math.PI * 2;
+      scale[i] = 0.6 + rng.nextFloat() * 0.9;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('aPhase', new THREE.BufferAttribute(phase, 1));
+    geo.setAttribute('aScale', new THREE.BufferAttribute(scale, 1));
+
+    const isGolden = ctx.config.timeOfDay === 'golden';
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uColor: { value: new THREE.Color(isGolden ? 0xffcf88 : 0xfff5e0) },
+        uSunDir: { value: this.sunDir.clone() },
+        uOpacity: { value: isGolden ? 0.55 : 0.25 },
+      },
+      vertexShader: /* glsl */ `
+        attribute float aPhase;
+        attribute float aScale;
+        uniform float uTime;
+        uniform vec3 uSunDir;
+        varying float vAlpha;
+        void main() {
+          vec3 p = position;
+          p.x += sin(uTime * 0.35 + aPhase) * 0.85;
+          p.y += mod(uTime * 0.14 + aPhase, 3.0) - 1.5;
+          p.z += cos(uTime * 0.31 + aPhase * 1.3) * 0.85;
+          vec4 mv = modelViewMatrix * vec4(p, 1.0);
+          float dist = max(1.0, -mv.z);
+          vec3 viewDir = normalize(cameraPosition - p);
+          // forward-scattering boost when looking toward sun shafts
+          float shaft = pow(max(dot(-viewDir, uSunDir), 0.0), 3.0);
+          float shimmer = 0.55 + 0.45 * sin(uTime * 1.8 + aPhase * 3.0);
+          vAlpha = shimmer * (0.35 + 0.65 * shaft) * smoothstep(55.0, 6.0, dist);
+          gl_PointSize = clamp((16.0 * aScale) / dist, 1.5, 6.0);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 uColor;
+        uniform float uOpacity;
+        varying float vAlpha;
+        void main() {
+          vec2 d = gl_PointCoord - vec2(0.5);
+          float r2 = dot(d, d);
+          if (r2 > 0.25) discard;
+          float soft = pow(1.0 - r2 * 4.0, 1.8);
+          gl_FragColor = vec4(uColor, soft * vAlpha * uOpacity);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+
+    this._dustMotes = new THREE.Points(geo, mat);
+    this._dustMotes.frustumCulled = false;
+    this._dustMotes.renderOrder = 10;
+    this._dustMat = mat;
+    ctx.scene.add(this._dustMotes);
   }
 
   _buildEnv() {
@@ -209,10 +289,17 @@ export class SkySystem {
   }
 
   update(dt, ctx) {
-    // static per time-of-day preset for now; animation lands with the player system.
+    if (this._dustMat && !ctx.config.shot) {
+      this._dustMat.uniforms.uTime.value = ctx.time.elapsed;
+    }
   }
 
   dispose() {
+    if (this._dustMotes) {
+      this.ctx.scene.remove(this._dustMotes);
+      this._dustMotes.geometry.dispose();
+      this._dustMat.dispose();
+    }
     this._skyMat.dispose();
     this.dome.geometry.dispose();
     if (this.envRT) this.envRT.dispose();
