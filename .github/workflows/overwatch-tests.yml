@@ -27,4 +27,6 @@ jobs:
           cache: npm
           cache-dependency-path: overwatch/package-lock.json
       - run: npm ci
+      - run: npx --yes eslint@8 --no-eslintrc --env browser,es2024,node --parser-options ecmaVersion:latest,sourceType:module --rule 'no-undef: error' src/ shared/ server/
       - run: npm test
+      - run: npm run build
