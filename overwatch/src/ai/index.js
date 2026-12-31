@@ -28,6 +28,8 @@ const PAUSE_MAX = 1.5;
 const MAX_RANGE = 55;
 const MOVE_SPEED = 3.2;
 const HP = 100;
+const REACTION = 0.6;    // s between seeing the player and the first round
+const SPAWN_GRACE = 3;   // s of held fire after the player (re)spawns
 
 // Deterministic cover points around the plaza (near benches, curbs, fountain).
 const COVER_POINTS = [
@@ -69,6 +71,7 @@ export class AiSystem {
     this.rng = ctx.rng.fork(0xa11ce);
     this.soldiers = [];
     this._subs = [];
+    this._grace = SPAWN_GRACE;
 
     const materials = ctx.get('materials');
     const tint = this.rng.pick([0x525a3c, 0x5a5240, 0x4a4a3e, 0x3f4634, 0x55472f, 0x4b4f43]);
@@ -89,23 +92,29 @@ export class AiSystem {
 
   _spawnSoldiers() {
     const half = { x: 0.35, y: 0.9, z: 0.35 };
+    const isArena = this.ctx.config.map === 'arena';
+    const cands = isArena ? ARENA_SPAWNS : SPAWN_CANDIDATES;
     let placed = 0;
-    for (const cand of SPAWN_CANDIDATES) {
+    for (const cand of cands) {
       if (placed >= SOLDIER_COUNT) break;
-      const center = { x: cand.x, y: half.y, z: cand.z };
+      // the ground is not at y=0 on every map (the plaza paving tops out at 0.4)
+      const down = this.physics.raycastStatic({ x: cand.x, y: 1, z: cand.z }, { x: 0, y: -1, z: 0 }, 2);
+      const floor = down.hit ? 1 - down.distance : 0;
+      const center = { x: cand.x, y: floor + half.y + 0.01, z: cand.z };
       if (this.physics.overlaps(center, half)) continue; // inside a prop/curb
-      if (Math.abs(cand.x) < 4.5 && Math.abs(cand.z) < 4.5) continue; // fountain
-      this._spawnSoldier(cand.x, cand.z);
+      if (!isArena && Math.abs(cand.x) < 4.5 && Math.abs(cand.z) < 4.5) continue; // fountain
+      this._spawnSoldier(cand.x, cand.z, floor);
       placed++;
     }
   }
 
-  _spawnSoldier(x, z) {
+  _spawnSoldier(x, z, y = 0) {
     const rng = this.rng.fork(0x50d + this.soldiers.length * 131);
+    const covers = this.ctx.config.map === 'arena' ? ARENA_COVER : COVER_POINTS;
     // nearest unclaimed cover point
     let cover = null;
     let bestD = Infinity;
-    for (const c of COVER_POINTS) {
+    for (const c of covers) {
       const d = (c.x - x) ** 2 + (c.z - z) ** 2;
       if (d < bestD && !this._coverUsed(c)) {
         bestD = d;
@@ -115,7 +124,7 @@ export class AiSystem {
     if (!cover) cover = { x: -x, z: -z };
 
     const outer = new THREE.Group(); // carries position + yaw
-    outer.position.set(x, 0, z);
+    outer.position.set(x, y, z);
     outer.rotation.y = Math.atan2(-x, -z); // face the plaza
     this.scene.add(outer);
 
@@ -125,8 +134,8 @@ export class AiSystem {
 
     // dynamic flesh hitbox — player rounds hit it via physics.raycast
     const box = {
-      min: [x - 0.35, 0, z - 0.35],
-      max: [x + 0.35, 1.8, z + 0.35],
+      min: [x - 0.35, y, z - 0.35],
+      max: [x + 0.35, y + 1.8, z + 0.35],
       surface: 'flesh',
       actor: null,
     };
@@ -139,7 +148,7 @@ export class AiSystem {
       bones,
       skeleton,
       box,
-      pos: new THREE.Vector3(x, 0, z),
+      pos: new THREE.Vector3(x, y, z),
       vel: new THREE.Vector3(),
       hp: HP,
       cover,
@@ -150,6 +159,7 @@ export class AiSystem {
       burstLeft: 0,
       pauseT: 0,
       advanceT: 0,
+      noLosT: 0,
       deathT: 0,
       dead: false,
       eye: new THREE.Vector3(),
@@ -186,7 +196,7 @@ export class AiSystem {
         e.emit('damage:dealt', {
           target: s,
           amount: p.damage || 25,
-          headshot: p.point && p.point.y > 1.55,
+          headshot: p.point && p.point.y > s.pos.y + 1.55,
           killed,
           point: p.point,
         });
@@ -242,13 +252,19 @@ export class AiSystem {
 
   fixedUpdate(h, ctx) {
     if (ctx.config.shot) return; // frozen rig: captures stay bit-identical
+    if (ctx.get('player').dead) {
+      this._grace = SPAWN_GRACE;
+      for (const s of this.soldiers) if (s.state === 'fire') s.state = 'hold';
+    } else {
+      this._grace -= h;
+    }
     for (const s of this.soldiers) this._fixedStep(s, h, ctx);
   }
 
   _fixedStep(s, h, ctx) {
     if (s.dead) return;
     const p = ctx.get('player');
-    s.eye.set(s.pos.x, 1.5, s.pos.z);
+    s.eye.set(s.pos.x, s.pos.y + 1.5, s.pos.z);
     s.toPlayer.set(p.pos.x, p.pos.y + 1.5, p.pos.z).sub(s.eye);
     const dist = s.toPlayer.length();
     const wantYaw = Math.atan2(s.toPlayer.x, s.toPlayer.z);
@@ -261,6 +277,7 @@ export class AiSystem {
       if (d < 0.8 || s.advanceT > 14) {
         s.state = 'hold';
         s.advanceT = 0;
+        s.noLosT = 0;
       } else {
         s.fwd.divideScalar(Math.max(d, 1e-5));
         s.vel.x = s.fwd.x * MOVE_SPEED;
@@ -272,11 +289,32 @@ export class AiSystem {
       s.vel.z = 0;
       s.animSpeed = 0;
       const los = this._los(s);
-      if (s.state === 'hold' && los && dist < MAX_RANGE && !ctx.get('player').dead) {
+      if (s.state === 'hold' && los && dist < MAX_RANGE && !ctx.get('player').dead && this._grace <= 0) {
         s.state = 'fire';
-        s.fireT = 0;
+        s.fireT = -REACTION;
         s.burstLeft = BURST_MIN + Math.floor(this.rng.nextFloat() * (BURST_MAX - BURST_MIN + 1));
         s.pauseT = 0;
+        s.noLosT = 0;
+      } else if (s.state === 'hold' && !los && !p.dead && this._grace <= 0) {
+        // Reposition toward a cover point closer to the player if stuck without LOS
+        s.noLosT += h;
+        if (s.noLosT > 3.5) {
+          s.noLosT = 0;
+          const covers = ctx.config.map === 'arena' ? ARENA_COVER : COVER_POINTS;
+          let nextCover = null;
+          let bestScore = (s.pos.x - p.pos.x) ** 2 + (s.pos.z - p.pos.z) ** 2;
+          for (const c of covers) {
+            if (c === s.cover || this._coverUsed(c)) continue;
+            const dPlayer = (c.x - p.pos.x) ** 2 + (c.z - p.pos.z) ** 2;
+            if (dPlayer < bestScore) {
+              bestScore = dPlayer;
+              nextCover = c;
+            }
+          }
+          s.cover = nextCover || { x: p.pos.x, z: p.pos.z };
+          s.state = 'advance';
+          s.advanceT = 0;
+        }
       } else if (s.state === 'fire') {
         s.fireT += h;
         if (s.burstLeft > 0 && s.fireT >= ROUND_INTERVAL) {
@@ -337,7 +375,7 @@ export class AiSystem {
     const spread = Math.min(0.05, 0.006 + dist * 0.0008);
     const a = rng.nextFloat() * Math.PI * 2;
     const r = Math.sqrt(rng.nextFloat()) * spread;
-    s.muzzle.set(s.pos.x + Math.sin(s.outer.rotation.y) * 0.5, 1.45, s.pos.z + Math.cos(s.outer.rotation.y) * 0.5);
+    s.muzzle.set(s.pos.x + Math.sin(s.outer.rotation.y) * 0.5, s.pos.y + 1.45, s.pos.z + Math.cos(s.outer.rotation.y) * 0.5);
     const p = ctx.get('player');
     this._end.set(p.pos.x + Math.cos(a) * r * dist, p.pos.y + 1.5, p.pos.z + Math.sin(a) * r * dist);
     ctx.events.emit('bullet:tracer', { from: s.muzzle, to: this._end, speed: 700 });
@@ -366,7 +404,7 @@ export class AiSystem {
       s.deathT += dt;
       const k = Math.min(1, s.deathT / 0.45);
       s.outer.rotation.x = -k * Math.PI / 2;
-      s.outer.position.y = -k * 0.85;
+      s.outer.position.y = s.pos.y - k * 0.85;
       if (s.deathT > 4) s.outer.visible = false;
       return;
     }
