@@ -12,6 +12,7 @@
 import { defaultServerUrl } from '../core/config.js';
 import { SettingsPanel } from './settings.js';
 import { controlsSeen, showControls } from './controls.js';
+import { BASE_SENSITIVITY, SETTINGS_RANGES, loadSettings, saveSettings } from '../core/settings.js';
 import { gameInfo, reportErrors, sendReport } from './feedback.js';
 import { inviteUrl, pickQuickPlay, readInvite, roomCode, roomsUrl } from '../../shared/lobby.js';
 
@@ -497,6 +498,17 @@ export class MenuManager {
       <div class="ow-pause-dialog">
         <h2 class="ow-pause-title">GAME MENU</h2>
         <p class="ow-pause-prompt">Would you like to close the game menu?</p>
+        <div style="margin:14px 0 4px;padding:10px 12px;border-radius:8px;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.2);text-align:left;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <span class="ow-field-label" style="margin:0;">AIM SENSITIVITY</span>
+            <span id="pause-sens-val" style="font-size:13px;font-weight:700;color:#e2e8f0;font-variant-numeric:tabular-nums;">1.00</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <button class="ow-secondary-btn" id="pause-sens-dec" style="margin:0;padding:4px 12px;width:auto;font-size:15px;">−</button>
+            <input type="range" id="pause-sens-slider" min="${SETTINGS_RANGES.sensitivity.min}" max="${SETTINGS_RANGES.sensitivity.max}" step="${SETTINGS_RANGES.sensitivity.step}" style="flex:1;accent-color:#3b82f6;cursor:pointer;" />
+            <button class="ow-secondary-btn" id="pause-sens-inc" style="margin:0;padding:4px 12px;width:auto;font-size:15px;">+</button>
+          </div>
+        </div>
         <div style="display:flex;gap:12px;margin-top:20px;">
           <button class="ow-primary-btn" id="pause-resume-btn" style="flex:1;margin:0;">RESUME GAME</button>
           <button class="ow-secondary-btn" id="pause-exit-btn" style="flex:1;margin:0;background:rgba(239,68,68,0.18);border-color:rgba(239,68,68,0.4);color:#fca5a5;">EXIT MATCH</button>
@@ -639,7 +651,20 @@ export class MenuManager {
 
     // Settings (start menu tab and pause dialog)
     this._el.querySelector('#tab-settings-btn').addEventListener('click', () => this.settings.show());
-    this._pauseEl.querySelector('#pause-settings-btn').addEventListener('click', () => this.settings.show());
+    this._pauseEl.querySelector('#pause-settings-btn').addEventListener('click', () => this.settings.show(() => this._syncPauseSens()));
+    const sensSlider = this._pauseEl.querySelector('#pause-sens-slider');
+    const setPauseSens = (val) => {
+      const clamped = Math.min(SETTINGS_RANGES.sensitivity.max, Math.max(SETTINGS_RANGES.sensitivity.min, Math.round(val * 20) / 20));
+      const s = loadSettings();
+      s.sensitivity = clamped;
+      saveSettings(s);
+      this.settings.settings.sensitivity = clamped;
+      this.ctx.config.mouseSensitivity = BASE_SENSITIVITY * clamped;
+      this._syncPauseSens();
+    };
+    sensSlider.addEventListener('input', (e) => setPauseSens(Number(e.target.value)));
+    this._pauseEl.querySelector('#pause-sens-dec').addEventListener('click', () => setPauseSens(Number(sensSlider.value) - 0.1));
+    this._pauseEl.querySelector('#pause-sens-inc').addEventListener('click', () => setPauseSens(Number(sensSlider.value) + 0.1));
     this._pauseEl.querySelector('#pause-controls-btn').addEventListener('click', () => this.showControls(false));
     this._el.querySelector('#menu-controls-link').addEventListener('click', (e) => {
       e.preventDefault();
@@ -741,9 +766,18 @@ export class MenuManager {
     this.ctx.time.state.scale = 1;
   }
 
+  _syncPauseSens() {
+    const s = loadSettings();
+    const slider = this._pauseEl.querySelector('#pause-sens-slider');
+    const out = this._pauseEl.querySelector('#pause-sens-val');
+    if (slider) slider.value = String(s.sensitivity);
+    if (out) out.textContent = s.sensitivity.toFixed(2);
+  }
+
   showPauseMenu() {
     if (this.isOpen) return;
     this.isPauseOpen = true;
+    this._syncPauseSens();
     const cfg = this.ctx.config;
     const box = this._pauseEl.querySelector('#pause-invite');
     box.style.display = cfg.server ? 'block' : 'none';
