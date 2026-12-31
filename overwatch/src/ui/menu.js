@@ -785,6 +785,10 @@ export class MenuManager {
     ) {
       this.hideStartMenu();
       window.history.replaceState({}, '', url.href);
+      if (!controlsSeen()) {
+        this.showControls(true); // the first game ever: controls first, as after a reload
+        return;
+      }
       setTimeout(() => this.ctx.canvas.requestPointerLock(), 100);
       return;
     }
