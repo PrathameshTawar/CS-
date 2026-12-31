@@ -1596,35 +1596,40 @@ export class DemoGame implements GameUIHost, GameAIHost {
     this.abilities.update(deltaTime);
 
     // --- AI update ---
+    // Hold enemy combat while mode selection or start overlay is open so the
+    // player isn't shot before picking a mode.
+    const menuOpen = Boolean(this.modeSelect || this.startOverlay?.isConnected);
     const time = performance.now() / 1000;
-    const playerVisible = true;
-    for (const enemy of this.enemies) {
-      if (!enemy.alive) continue;
-      enemy.update(deltaTime, playerPos, playerVisible, time);
-      // Sync mesh + rig animation
-      const mesh = this.enemyMeshes.get(enemy.id);
-      const rig = this.enemyRigs.get(enemy.id);
-      if (mesh) {
-        mesh.position.copy(enemy.position);
-        mesh.rotation.y = enemy.yaw;
+    const playerVisible = !menuOpen;
+    if (!menuOpen) {
+      for (const enemy of this.enemies) {
+        if (!enemy.alive) continue;
+        enemy.update(deltaTime, playerPos, playerVisible, time);
+        // Sync mesh + rig animation
+        const mesh = this.enemyMeshes.get(enemy.id);
+        const rig = this.enemyRigs.get(enemy.id);
+        if (mesh) {
+          mesh.position.copy(enemy.position);
+          mesh.rotation.y = enemy.yaw;
+        }
+        if (rig) {
+          const prev = this.prevEnemyPos.get(enemy.id);
+          const speed = prev ? prev.distanceTo(enemy.position) / Math.max(deltaTime, 0.001) : 0;
+          this.prevEnemyPos.set(enemy.id, enemy.position.clone());
+          rig.update(deltaTime, { moving: speed > 0.4, speed, alive: enemy.alive });
+        }
       }
-      if (rig) {
-        const prev = this.prevEnemyPos.get(enemy.id);
-        const speed = prev ? prev.distanceTo(enemy.position) / Math.max(deltaTime, 0.001) : 0;
-        this.prevEnemyPos.set(enemy.id, enemy.position.clone());
-        rig.update(deltaTime, { moving: speed > 0.4, speed, alive: enemy.alive });
-      }
+      this.squads.update(deltaTime, playerPos);
+
+      // T4.5: squad commander issues tactical orders (≤1s refresh, R33.4).
+      this.squadCommander?.update(deltaTime, playerPos);
+      // T4.6: fire due reinforcement spawns (8s after the call, R33.3).
+      this.processPendingReinforcements();
+
+      // --- AI Director (AI mode only) ---
+      this.director?.update(deltaTime);
+      this.missionAgent?.update(deltaTime);
     }
-    this.squads.update(deltaTime, playerPos);
-
-    // T4.5: squad commander issues tactical orders (≤1s refresh, R33.4).
-    this.squadCommander?.update(deltaTime, playerPos);
-    // T4.6: fire due reinforcement spawns (8s after the call, R33.3).
-    this.processPendingReinforcements();
-
-    // --- AI Director (AI mode only) ---
-    this.director?.update(deltaTime);
-    this.missionAgent?.update(deltaTime);
     if (this.balanceAgent) {
       this.balanceAgent.update(deltaTime);
       if (this.balanceAgent.isTransitioning()) {
