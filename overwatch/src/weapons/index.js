@@ -196,7 +196,7 @@ export class WeaponSystem {
     const s2 = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.05, 0.08), this._matDark);
     s2.position.set(0, -0.01, 0.32);
     this._stockGroup.add(s1, s2);
-    g.add(this._stockGroup);
+    this._g.add(this._stockGroup);
     // sniper scope attachment (shown when sniper is selected)
     this._scopeGroup = new THREE.Group();
     const scopeTube = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.22, 12), this._matDark);
@@ -207,7 +207,7 @@ export class WeaponSystem {
     scopeBell.position.set(0, 0.085, -0.14);
     this._scopeGroup.add(scopeTube, scopeBell);
     this._scopeGroup.visible = false;
-    g.add(this._scopeGroup);
+    this._g.add(this._scopeGroup);
     // pistol grip (angled)
     const grip = this._box(0.045, 0.09, 0.05, this._matGrip, 0, -0.07, 0.08);
     grip.rotation.x = -0.28;
