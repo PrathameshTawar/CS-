@@ -194,8 +194,9 @@ export class PlayerSystem {
     const inp = ctx.input;
     // look
     const aim = inp.consumeAim();
-    // a scope (zoom past 40°) slows the mouse in step with the zoom
-    const sens = ctx.config.mouseSensitivity * (this.adsFov < 40 ? 1 - this.ads * (1 - this.adsFov / ctx.config.fov) : 1);
+    // a scope (zoom past 40°) slows the mouse in step with the zoom; regular ADS slows by 35%
+    const adsScale = this.adsFov < 40 ? 1 - this.ads * (1 - this.adsFov / ctx.config.fov) : 1 - this.ads * 0.35;
+    const sens = ctx.config.mouseSensitivity * adsScale;
     this.lastAim.dx = aim.dx;
     this.lastAim.dy = aim.dy;
     this.yaw -= aim.dx * sens;
