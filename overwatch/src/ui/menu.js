@@ -185,6 +185,27 @@ export class MenuManager {
       .ow-menu-body {
         padding: 26px 32px;
       }
+      .ow-advanced-details {
+        margin-bottom: 18px;
+      }
+      .ow-advanced-summary {
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 1.2px;
+        text-transform: uppercase;
+        color: #7d96b8;
+        cursor: pointer;
+        user-select: none;
+        padding: 4px 0;
+        transition: color 0.15s ease;
+      }
+      .ow-advanced-summary:hover {
+        color: #9cb2cf;
+      }
+      .ow-advanced-details[open] .ow-advanced-summary {
+        color: #60a5fa;
+        margin-bottom: 10px;
+      }
       .ow-field-group {
         margin-bottom: 18px;
       }
@@ -449,13 +470,16 @@ export class MenuManager {
             </div>
           </div>
 
-          <div class="ow-field-group">
-            <label class="ow-field-label">Server WebSocket URL</label>
-            <input type="text" class="ow-input-text" id="mp-server-input" value="${escapeHtml(this.prefs.server)}" />
-            <div style="font-size:11px;color:#7089a8;margin-top:5px;">
-              Tip: Run <code style="color:#60a5fa;">npm run server</code> in terminal for local hosting on port 8787.
+          <details class="ow-advanced-details" id="mp-custom-server">
+            <summary class="ow-advanced-summary">Advanced: Custom Server</summary>
+            <div class="ow-field-group" style="margin-bottom:0;padding:12px;border-radius:6px;background:rgba(10,15,26,0.45);border:1px solid rgba(80,120,180,0.2);">
+              <label class="ow-field-label" for="mp-server-input">Server WebSocket URL</label>
+              <input type="text" class="ow-input-text" id="mp-server-input" value="${escapeHtml(this.prefs.server)}" />
+              <div style="font-size:11px;color:#7089a8;margin-top:5px;">
+                Tip: Run <code style="color:#60a5fa;">npm run server</code> in terminal for local hosting on port 8787.
+              </div>
             </div>
-          </div>
+          </details>
 
           <div class="ow-field-group">
             <label class="ow-field-label">Game Mode & Map</label>
