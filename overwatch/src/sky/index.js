@@ -27,8 +27,10 @@ void main() {
   float h = clamp(dir.y, -1.0, 1.0);
   float sunAmt = pow(max(dot(dir, sunDir), 0.0), 2400.0);
   float sunHalo = pow(max(dot(dir, sunDir), 0.0), 22.0);
-  // Rayleigh-ish gradient: blue zenith, pale horizon
-  vec3 sky = mix(horizonColor, zenithColor, pow(clamp(h, 0.0, 1.0), 0.58));
+  // Rayleigh-ish gradient: deep zenith, atmospheric horizon
+  vec3 sky = mix(horizonColor, zenithColor, pow(clamp(h, 0.0, 1.0), 0.52));
+  // subtle horizon atmospheric band
+  sky += horizonColor * exp(-abs(h) * 8.0) * 0.08;
   // warm scattering near the sun
   float sunWarm = pow(max(dot(dir, sunDir), 0.0), 6.0);
   sky += sunColor * sunWarm * 0.1;
@@ -47,65 +49,69 @@ const TIMES = {
     sunElev: 0.62,
     sunAz: 2.5,
     sunColor: 0xfff2dc,
-    sunIntensity: 3.4,
-    zenith: 0x3a5b9d,
-    horizon: 0xcfe0ee,
-    ground: 0x4a3f38,
-    fog: 0xcfe0ee,
-    fogDensity: 0.0042,
-    hemiSky: 0xbcd0e8,
-    hemiGround: 0x5c5148,
-    hemiIntensity: 0.55,
-    fillIntensity: 0.3,
-    exposure: 1.0,
+    sunIntensity: 3.7,
+    zenith: 0x2c4b8c,
+    horizon: 0xb9d1e6,
+    ground: 0x342d28,
+    fog: 0xaec7de,
+    fogDensity: 0.004,
+    hemiSky: 0x9cbbe0,
+    hemiGround: 0x342d28,
+    hemiIntensity: 0.38,
+    fillIntensity: 0.18,
+    envIntensity: 0.62,
+    exposure: 0.98,
   },
   golden: {
     sunElev: 0.24,
     sunAz: 2.9,
-    sunColor: 0xff9e4a,
-    sunIntensity: 2.7,
-    zenith: 0x2e4a86,
-    horizon: 0xf7a45c,
-    ground: 0x574a3a,
-    fog: 0xf7a45c,
-    fogDensity: 0.005,
-    hemiSky: 0xffb36b,
-    hemiGround: 0x4a4238,
-    hemiIntensity: 0.45,
-    fillIntensity: 0.22,
-    exposure: 1.05,
+    sunColor: 0xffa858,
+    sunIntensity: 3.15,
+    zenith: 0x1e3568,
+    horizon: 0xe89658,
+    ground: 0x2e2620,
+    fog: 0xc98b63,
+    fogDensity: 0.0046,
+    hemiSky: 0x7c92b8,
+    hemiGround: 0x28211c,
+    hemiIntensity: 0.34,
+    fillIntensity: 0.14,
+    envIntensity: 0.6,
+    exposure: 1.0,
   },
   dusk: {
     sunElev: -0.06,
     sunAz: 3.2,
     sunColor: 0xff7a3c,
-    sunIntensity: 1.5,
-    zenith: 0x141c3a,
-    horizon: 0xd85c3a,
-    ground: 0x2c2526,
-    fog: 0xd85c3a,
-    fogDensity: 0.0065,
-    hemiSky: 0x4a4a7a,
-    hemiGround: 0x241f22,
-    hemiIntensity: 0.32,
-    fillIntensity: 0.12,
-    exposure: 1.25,
+    sunIntensity: 1.85,
+    zenith: 0x101733,
+    horizon: 0xc85538,
+    ground: 0x1c171a,
+    fog: 0x8c473e,
+    fogDensity: 0.0058,
+    hemiSky: 0x3d4878,
+    hemiGround: 0x161318,
+    hemiIntensity: 0.26,
+    fillIntensity: 0.1,
+    envIntensity: 0.58,
+    exposure: 1.15,
   },
   night: {
     sunElev: -0.42,
     sunAz: 1.2,
     sunColor: 0x7fa4cc,
-    sunIntensity: 0.55,
-    zenith: 0x05070f,
-    horizon: 0x0c1220,
-    ground: 0x0a0a10,
-    fog: 0x0c1220,
-    fogDensity: 0.008,
-    hemiSky: 0x1c2740,
-    hemiGround: 0x0c0e14,
-    hemiIntensity: 0.24,
-    fillIntensity: 0.05,
-    exposure: 1.45,
+    sunIntensity: 0.78,
+    zenith: 0x04060d,
+    horizon: 0x0a101d,
+    ground: 0x07080d,
+    fog: 0x080c16,
+    fogDensity: 0.0072,
+    hemiSky: 0x18243d,
+    hemiGround: 0x07080d,
+    hemiIntensity: 0.18,
+    fillIntensity: 0.06,
+    envIntensity: 0.55,
+    exposure: 1.32,
   },
 };
 
@@ -142,7 +148,8 @@ export class SkySystem {
     ctx.scene.add(this.sun.target);
 
     // --- fill + hemisphere (key / fill / rim separation) ---
-    this.fill = new THREE.DirectionalLight(new THREE.Color(t.horizon), t.fillIntensity);
+    // Anti-sun fill uses cool sky hue (hemiSky) for warm-key / cool-shadow contrast
+    this.fill = new THREE.DirectionalLight(new THREE.Color(t.hemiSky), t.fillIntensity);
     this.fill.position.copy(this.sunDir).multiplyScalar(-1).multiplyScalar(60);
     this.fill.position.y = Math.max(6, this.fill.position.y);
     this.fill.target.position.set(0, 0, 0);
@@ -177,6 +184,7 @@ export class SkySystem {
 
     // --- PMREM environment map for IBL ---
     this._buildEnv();
+    ctx.scene.environmentIntensity = t.envIntensity ?? 0.62;
 
     // --- fog ---
     this.fog = new THREE.FogExp2(new THREE.Color(t.fog), t.fogDensity);
