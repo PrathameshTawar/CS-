@@ -7,6 +7,7 @@
 // shot mode no events fire so the HUD stays at rest.
 
 import { MenuManager } from './menu.js';
+import { TouchControls } from './touch.js';
 
 export class UiSystem {
   static id = 'ui';
@@ -32,6 +33,8 @@ export class UiSystem {
     this._wire();
     this.menu = new MenuManager(ctx);
     this.menu.init();
+    this.touch = new TouchControls(ctx);
+    this.touch.init();
   }
 
   _build() {
@@ -239,6 +242,7 @@ export class UiSystem {
     this._chL.style.left = `-${off}px`;
     this._chR.style.left = '1px';
     this._cross.style.opacity = String((w && w.scoped) || (p && p.dead) ? 0 : ads > 0.5 ? 0.25 : 1);
+    if (this.touch) this.touch.update(dt);
   }
 
   dispose() {
@@ -246,6 +250,7 @@ export class UiSystem {
     this._subs.length = 0;
     if (this._el) this._el.remove();
     if (this.menu) this.menu.dispose();
+    if (this.touch) this.touch.dispose();
   }
 }
 
