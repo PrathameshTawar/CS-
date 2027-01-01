@@ -19,7 +19,7 @@ import {
   siteAt,
 } from '../../shared/bomb.js';
 import { ARENA } from '../../shared/maps/arena.js';
-import { BOMBEV_EXPLODED, MODE_BOMB, PHASE_FREEZE, PHASE_LIVE, TICK_RATE, USE_DEFUSE, USE_PLANT } from '../../shared/protocol.js';
+import { BOMBEV_EXPLODED, MODE_BOMB, PHASE_FREEZE, PHASE_LIVE, PHASE_WARMUP, TICK_RATE, USE_DEFUSE, USE_PLANT } from '../../shared/protocol.js';
 
 export class BombSystem {
   static id = 'bomb';
@@ -30,10 +30,19 @@ export class BombSystem {
     this.player = ctx.get('player');
     this._beepT = 0;
     this._boom = null; // { t, light, sphere }
-    if (ctx.config.shot || !ctx.config.server) return; // online only
-    this._buildModel();
-    this._buildHud();
-    this._subs = [ctx.events.on('bomb:event', (e) => e.kind === BOMBEV_EXPLODED && this._explode())];
+    if (ctx.config.shot) return;
+    const hasSites = ctx.config.map === 'arena';
+    if (!ctx.config.server && !hasSites) return;
+    if (ctx.config.server) {
+      this._buildModel();
+      this._buildHud();
+      this._subs = [ctx.events.on('bomb:event', (e) => e.kind === BOMBEV_EXPLODED && this._explode())];
+    }
+    if (hasSites) {
+      this._proj = new THREE.Vector3();
+      this._camFwd = new THREE.Vector3();
+      this._buildBeacons();
+    }
   }
 
   get _net() {
@@ -82,10 +91,12 @@ export class BombSystem {
   update(dt, ctx) {
     this._updateBoom(dt);
     const net = this._net;
-    if (!this._hud || !net) return;
-    const active = net.status === 'online' && net.mode === MODE_BOMB;
+    const active = Boolean(net && net.status === 'online' && net.mode === MODE_BOMB);
     const bomb = active ? net.bomb : null;
     const state = bomb ? bomb[0] : 0;
+
+    if (this._beaconsEl) this._updateBeacons(ctx, net, active, bomb, state);
+    if (!this._hud || !net) return;
 
     // the bomb, where it lies
     const shown = state === BOMB_DROPPED || state === BOMB_PLANTED;
@@ -183,6 +194,148 @@ export class BombSystem {
     this._boom = null;
   }
 
+  _buildBeacons() {
+    const root = document.createElement('div');
+    root.id = 'hud-bomb-beacons';
+    root.style.cssText =
+      'position:fixed;inset:0;z-index:24;pointer-events:none;overflow:hidden;' +
+      'font-family:ui-monospace,Consolas,monospace;';
+    document.body.appendChild(root);
+    this._beaconsEl = root;
+    this._beaconsVisible = true;
+    this._bombMode = '';
+
+    this._siteBeacons = [];
+    for (const [name, site] of Object.entries(ARENA.sites || {})) {
+      const b = this._makeBeacon(name, '#ffd27a');
+      b.pos.set((site.min[0] + site.max[0]) * 0.5, 1.8, (site.min[1] + site.max[1]) * 0.5);
+      this._siteBeacons.push(b);
+    }
+    this._bombBeacon = this._makeBeacon('BOMB', '#ff4d38');
+  }
+
+  _makeBeacon(label, accent) {
+    const el = document.createElement('div');
+    el.style.cssText =
+      'position:absolute;left:0;top:0;display:none;flex-direction:column;align-items:center;' +
+      'transform:translate3d(-999px,-999px,0) translate(-50%,-50%);will-change:transform,opacity;';
+    const badge = document.createElement('div');
+    badge.style.cssText =
+      `min-width:24px;height:24px;padding:0 6px;display:flex;align-items:center;justify-content:center;` +
+      `background:rgba(10,14,20,0.72);border:1.5px solid ${accent};border-radius:4px;` +
+      `color:${accent};font-size:12px;font-weight:700;letter-spacing:1px;` +
+      'box-shadow:0 2px 8px rgba(0,0,0,0.65);text-shadow:0 1px 2px #000;';
+    badge.textContent = label;
+    const dist = document.createElement('div');
+    dist.style.cssText =
+      'margin-top:2px;font-size:10px;font-weight:600;color:#e8eef5;' +
+      'text-shadow:0 1px 3px #000,0 0 2px #000;letter-spacing:0.5px;';
+    el.append(badge, dist);
+    this._beaconsEl.appendChild(el);
+    return { el, badge, dist, pos: new THREE.Vector3(), visible: false, lastDist: -1, label };
+  }
+
+  _setBeaconVisible(b, show) {
+    if (b.visible === show) return;
+    b.visible = show;
+    b.el.style.display = show ? 'flex' : 'none';
+  }
+
+  _updateBeacons(ctx, net, active, bomb, state) {
+    const online = Boolean(net && net.status === 'online');
+    const phase = online && net.game ? net.game[0] : -1;
+    const phaseOk = !online || (net.mode === MODE_BOMB && (phase === PHASE_WARMUP || phase === PHASE_FREEZE || phase === PHASE_LIVE));
+    const showAll = !this.player.dead && phaseOk;
+
+    if (this._beaconsVisible !== showAll) {
+      this._beaconsVisible = showAll;
+      this._beaconsEl.style.display = showAll ? 'block' : 'none';
+    }
+    if (!showAll) return;
+
+    const cam = ctx.camera;
+    cam.getWorldDirection(this._camFwd);
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+
+    const plantedSite = active && state === BOMB_PLANTED ? bomb[4] : null;
+    for (let i = 0; i < this._siteBeacons.length; i++) {
+      const b = this._siteBeacons[i];
+      if (plantedSite === b.label) {
+        this._setBeaconVisible(b, false);
+      } else {
+        this._projectBeacon(b, cam, w, h, 0.92);
+      }
+    }
+
+    const showPlanted = active && state === BOMB_PLANTED;
+    const showDropped = active && state === BOMB_DROPPED && net.team === net.attackers;
+    if (showPlanted || showDropped) {
+      this._bombBeacon.pos.set(bomb[1], bomb[2] + 0.65, bomb[3]);
+      const modeKey = showPlanted ? `p:${bomb[4] || ''}` : 'd';
+      if (this._bombMode !== modeKey) {
+        this._bombMode = modeKey;
+        const accent = showPlanted ? '#ff4d38' : '#ffb84d';
+        this._bombBeacon.badge.style.borderColor = accent;
+        this._bombBeacon.badge.style.color = accent;
+        this._bombBeacon.badge.textContent = showPlanted && bomb[4] ? `${bomb[4]} · BOMB` : 'BOMB';
+      }
+      const pulse = showPlanted ? 0.78 + 0.22 * Math.sin(ctx.time.state.raw * 8) : 0.95;
+      this._projectBeacon(this._bombBeacon, cam, w, h, pulse);
+    } else {
+      this._setBeaconVisible(this._bombBeacon, false);
+    }
+  }
+
+  _projectBeacon(b, cam, w, h, baseOpacity) {
+    this._proj.copy(b.pos).sub(cam.position);
+    const dist = this._proj.length();
+    const behind = this._proj.dot(this._camFwd) <= 0;
+
+    this._proj.copy(b.pos).project(cam);
+    let nx = this._proj.x;
+    let ny = this._proj.y;
+    if (behind) {
+      nx = -nx;
+      ny = -ny;
+    }
+
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    let dx = nx * cx;
+    let dy = -ny * cy;
+    const marginX = Math.min(40, cx * 0.2);
+    const marginY = Math.min(54, cy * 0.2);
+    const maxX = Math.max(1, cx - marginX);
+    const maxY = Math.max(1, cy - marginY);
+    const scale = Math.max(Math.abs(dx) / maxX, Math.abs(dy) / maxY);
+    const offScreen = behind || scale > 1;
+
+    if (behind && scale < 1e-4) {
+      dx = 0;
+      dy = maxY;
+    } else if (offScreen) {
+      const s = scale || 1;
+      dx /= s;
+      dy /= s;
+    }
+
+    const sx = Math.round(cx + dx);
+    const sy = Math.round(cy + dy);
+    this._setBeaconVisible(b, true);
+    b.el.style.transform = `translate3d(${sx}px,${sy}px,0) translate(-50%,-50%)`;
+
+    const nearAim = !offScreen && dx * dx + dy * dy < 3600;
+    const op = offScreen ? baseOpacity * 0.78 : nearAim ? baseOpacity * 0.55 : baseOpacity;
+    b.el.style.opacity = op.toFixed(2);
+
+    const m = Math.round(dist);
+    if (m !== b.lastDist) {
+      b.lastDist = m;
+      b.dist.textContent = `${m}m`;
+    }
+  }
+
   dispose() {
     if (this._subs) for (const off of this._subs) off();
     if (this._boom) this._clearBoom();
@@ -194,5 +347,6 @@ export class BombSystem {
       });
     }
     if (this._hud) this._hud.remove();
+    if (this._beaconsEl) this._beaconsEl.remove();
   }
 }
