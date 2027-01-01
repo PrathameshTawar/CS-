@@ -12,45 +12,59 @@ import { AGX_GLSL } from './agx.glsl.js';
 import { FullScreenTriangle, POST_VERT } from './FullScreenTriangle.js';
 import { Bloom } from './bloom.js';
 
+const GRADE_GLSL = /* glsl */ `
+vec3 owLinearToSRGB(vec3 c) {
+  vec3 lo = c * 12.92;
+  vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+  return mix(hi, lo, step(c, vec3(0.0031308)));
+}
+
+// Filmic contrast + shadow toe after AgX base curve: deepens blacks,
+// sharpens midtone separation, and restores subtle chroma without crushing
+// shadow detail or clipping highlights.
+vec3 owGrade(vec3 c) {
+  float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  vec3 contrasted = clamp((c - 0.18) * 1.12 + 0.18, 0.0, 1.0);
+  float toe = smoothstep(0.0, 0.12, luma);
+  c = mix(c * 0.88, contrasted, toe);
+  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  return clamp(mix(vec3(l), c, 1.06), 0.0, 1.0);
+}
+`;
+
 const COMPOSITE_FRAG = /* glsl */ `
 ${AGX_GLSL}
+${GRADE_GLSL}
 uniform sampler2D tDiffuse;
 uniform sampler2D tBloom;
 uniform float exposure;
 uniform float bloomStrength;
 varying vec2 vUv;
 
-vec3 owLinearToSRGB(vec3 c) {
-  vec3 lo = c * 12.92;
-  vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
-  return mix(hi, lo, step(c, vec3(0.0031308)));
-}
-
 void main() {
   vec3 c = texture2D(tDiffuse, vUv).rgb;
-  c += texture2D(tBloom, vUv).rgb * bloomStrength;
+  c += texture2D(tBloom, vUv).rgb * (bloomStrength * 0.72);
   c *= exposure;
   c = AgXToneMapping(c);
+  c = owGrade(c);
+  vec2 centered = vUv - 0.5;
+  c *= 1.0 - 0.16 * dot(centered, centered);
   gl_FragColor = vec4(owLinearToSRGB(c), 1.0);
 }`;
 
 const VIEW_FRAG = /* glsl */ `
 ${AGX_GLSL}
+${GRADE_GLSL}
 uniform sampler2D tDiffuse;
 uniform float exposure;
 varying vec2 vUv;
-
-vec3 owLinearToSRGB(vec3 c) {
-  vec3 lo = c * 12.92;
-  vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
-  return mix(hi, lo, step(c, vec3(0.0031308)));
-}
 
 void main() {
   vec4 t = texture2D(tDiffuse, vUv);
   vec3 c = t.rgb;
   c *= exposure;
   c = AgXToneMapping(c);
+  c = owGrade(c);
   gl_FragColor = vec4(owLinearToSRGB(c), t.a);
 }`;
 
@@ -151,7 +165,7 @@ export class RenderSystem {
       stencilBuffer: false,
     });
 
-    this._bloom = new Bloom(this.renderer, sw, sh, 4, 0.65);
+    this._bloom = new Bloom(this.renderer, sw, sh, 4, 1.15);
     this.renderer.setSize(sw, sh, false);
   }
 
