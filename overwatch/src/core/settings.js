@@ -5,7 +5,7 @@
 //
 // Pure functions except load/save, so the rules are unit-testable.
 
-export const BASE_SENSITIVITY = 0.0022; // radians per mouse count at sensitivity 1
+export const BASE_SENSITIVITY = 0.00045; // radians per mouse count at sensitivity 1
 
 export const SETTINGS_RANGES = Object.freeze({
   sensitivity: { min: 0.1, max: 5, step: 0.05 },

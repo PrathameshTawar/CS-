@@ -28,6 +28,12 @@ const PAUSE_MAX = 1.5;
 const MAX_RANGE = 55;
 const MOVE_SPEED = 3.2;
 const HP = 100;
+const REACTION = 0.6;    // s between seeing the player and the first round
+const SPAWN_GRACE = 3;   // s of held fire after the player (re)spawns
+const INTERMISSION = 3.5; // s between clearing a wave and the next wave
+const POINTS_KILL = 100;
+const POINTS_HEADSHOT = 150;
+const POINTS_WAVE_CLEAR = 250;
 
 // Deterministic cover points around the plaza (near benches, curbs, fountain).
 const COVER_POINTS = [
@@ -69,6 +75,15 @@ export class AiSystem {
     this.rng = ctx.rng.fork(0xa11ce);
     this.soldiers = [];
     this._subs = [];
+    this._grace = SPAWN_GRACE;
+    this.wave = 1;
+    this.score = 0;
+    this.kills = 0;
+    this._intermissionT = 0;
+    this._bannerT = 0;
+    this._hud = null;
+    this._banner = null;
+    this._lastHudText = '';
 
     const materials = ctx.get('materials');
     const tint = this.rng.pick([0x525a3c, 0x5a5240, 0x4a4a3e, 0x3f4634, 0x55472f, 0x4b4f43]);
@@ -85,37 +100,66 @@ export class AiSystem {
 
     this._spawnSoldiers();
     this._wire();
+    if (!ctx.config.shot) this._buildHud();
   }
 
   _spawnSoldiers() {
     const half = { x: 0.35, y: 0.9, z: 0.35 };
+    const isArena = this.ctx.config.map === 'arena';
+    const baseCands = isArena ? ARENA_SPAWNS : SPAWN_CANDIDATES;
+    let cands = baseCands;
+    let waveRng = null;
+    if (this.wave > 1) {
+      waveRng = this.rng.fork(0x7a7e + this.wave * 997);
+      cands = baseCands.slice();
+      for (let i = cands.length - 1; i > 0; i--) {
+        const j = Math.floor(waveRng.nextFloat() * (i + 1));
+        const tmp = cands[i];
+        cands[i] = cands[j];
+        cands[j] = tmp;
+      }
+    }
     let placed = 0;
-    for (const cand of SPAWN_CANDIDATES) {
+    for (const cand of cands) {
       if (placed >= SOLDIER_COUNT) break;
-      const center = { x: cand.x, y: half.y, z: cand.z };
+      // the ground is not at y=0 on every map (the plaza paving tops out at 0.4)
+      const down = this.physics.raycastStatic({ x: cand.x, y: 1, z: cand.z }, { x: 0, y: -1, z: 0 }, 2);
+      const floor = down.hit ? 1 - down.distance : 0;
+      const center = { x: cand.x, y: floor + half.y + 0.01, z: cand.z };
       if (this.physics.overlaps(center, half)) continue; // inside a prop/curb
-      if (Math.abs(cand.x) < 4.5 && Math.abs(cand.z) < 4.5) continue; // fountain
-      this._spawnSoldier(cand.x, cand.z);
+      if (!isArena && Math.abs(cand.x) < 4.5 && Math.abs(cand.z) < 4.5) continue; // fountain
+      this._spawnSoldier(cand.x, cand.z, floor, waveRng);
       placed++;
     }
   }
 
-  _spawnSoldier(x, z) {
-    const rng = this.rng.fork(0x50d + this.soldiers.length * 131);
-    // nearest unclaimed cover point
+  _spawnSoldier(x, z, y = 0, waveRng = null) {
+    const rng = (waveRng || this.rng).fork(0x50d + this.soldiers.length * 131);
+    const covers = this.ctx.config.map === 'arena' ? ARENA_COVER : COVER_POINTS;
     let cover = null;
-    let bestD = Infinity;
-    for (const c of COVER_POINTS) {
-      const d = (c.x - x) ** 2 + (c.z - z) ** 2;
-      if (d < bestD && !this._coverUsed(c)) {
-        bestD = d;
-        cover = c;
+    if (waveRng) {
+      const unclaimed = [];
+      for (const c of covers) {
+        if (!this._coverUsed(c)) unclaimed.push(c);
+      }
+      if (unclaimed.length > 0) {
+        cover = unclaimed[Math.floor(rng.nextFloat() * unclaimed.length)];
+      }
+    } else {
+      // nearest unclaimed cover point (wave 1 preserves exact initial layout)
+      let bestD = Infinity;
+      for (const c of covers) {
+        const d = (c.x - x) ** 2 + (c.z - z) ** 2;
+        if (d < bestD && !this._coverUsed(c)) {
+          bestD = d;
+          cover = c;
+        }
       }
     }
     if (!cover) cover = { x: -x, z: -z };
 
     const outer = new THREE.Group(); // carries position + yaw
-    outer.position.set(x, 0, z);
+    outer.position.set(x, y, z);
     outer.rotation.y = Math.atan2(-x, -z); // face the plaza
     this.scene.add(outer);
 
@@ -125,8 +169,8 @@ export class AiSystem {
 
     // dynamic flesh hitbox — player rounds hit it via physics.raycast
     const box = {
-      min: [x - 0.35, 0, z - 0.35],
-      max: [x + 0.35, 1.8, z + 0.35],
+      min: [x - 0.35, y, z - 0.35],
+      max: [x + 0.35, y + 1.8, z + 0.35],
       surface: 'flesh',
       actor: null,
     };
@@ -139,7 +183,7 @@ export class AiSystem {
       bones,
       skeleton,
       box,
-      pos: new THREE.Vector3(x, 0, z),
+      pos: new THREE.Vector3(x, y, z),
       vel: new THREE.Vector3(),
       hp: HP,
       cover,
@@ -150,6 +194,7 @@ export class AiSystem {
       burstLeft: 0,
       pauseT: 0,
       advanceT: 0,
+      noLosT: 0,
       deathT: 0,
       dead: false,
       eye: new THREE.Vector3(),
@@ -183,14 +228,15 @@ export class AiSystem {
         if (!s || s.dead) return;
         s.hp -= p.damage || 25;
         const killed = s.hp <= 0;
+        const headshot = Boolean(p.point && p.point.y > s.pos.y + 1.55);
         e.emit('damage:dealt', {
           target: s,
           amount: p.damage || 25,
-          headshot: p.point && p.point.y > 1.55,
+          headshot,
           killed,
           point: p.point,
         });
-        if (killed) this._kill(s, p.point, p.incident || new THREE.Vector3(0, 1, 0));
+        if (killed) this._kill(s, p.point, p.incident || new THREE.Vector3(0, 1, 0), headshot);
       }),
       // a grenade (single player): damage falls off with distance; walls block it
       e.on('explosion', (p) => {
@@ -207,7 +253,7 @@ export class AiSystem {
           s.hp -= amount;
           const killed = s.hp <= 0;
           e.emit('damage:dealt', { target: s, amount, headshot: false, killed, point: c });
-          if (killed) this._kill(s, c, new THREE.Vector3(c.x - at.x, 1, c.z - at.z).normalize());
+          if (killed) this._kill(s, c, new THREE.Vector3(c.x - at.x, 1, c.z - at.z).normalize(), false);
         }
       }),
     );
@@ -228,12 +274,86 @@ export class AiSystem {
     return null;
   }
 
-  _kill(s, point, dir) {
+  _kill(s, point, dir, headshot = false) {
     s.dead = true;
     s.state = 'dead';
     s.deathT = 0;
     this.physics.removeDynamic(s.box);
+    this.kills += 1;
+    this.score += headshot ? POINTS_HEADSHOT : POINTS_KILL;
     this.ctx.events.emit('actor:death', { actor: s, point, impulse: dir });
+    if (this._aliveCount() === 0 && this._intermissionT <= 0) {
+      this.score += POINTS_WAVE_CLEAR;
+      this._intermissionT = INTERMISSION;
+      this._showBanner(`WAVE ${this.wave} CLEARED`, INTERMISSION);
+    }
+    this._updateHud();
+  }
+
+  _aliveCount() {
+    let n = 0;
+    for (const s of this.soldiers) if (!s.dead) n++;
+    return n;
+  }
+
+  _nextWave() {
+    this.wave += 1;
+    for (const s of this.soldiers) {
+      this.scene.remove(s.outer);
+      if (!s.dead) this.physics.removeDynamic(s.box);
+    }
+    this.soldiers.length = 0;
+    this._spawnSoldiers();
+    this._grace = SPAWN_GRACE;
+    this.ctx.events.emit('ai:wave', { wave: this.wave, score: this.score });
+    this._showBanner(`WAVE ${this.wave}`, 2.0);
+    this._updateHud();
+  }
+
+  _buildHud() {
+    if (typeof document === 'undefined' || !document.body) return;
+    const pill = document.createElement('div');
+    pill.id = 'ai-wave-hud';
+    pill.style.cssText =
+      'position:fixed;left:24px;top:20px;z-index:24;pointer-events:none;' +
+      'font-family:ui-monospace,Consolas,monospace;font-size:13px;font-weight:700;letter-spacing:.8px;' +
+      'color:#e8eef5;background:rgba(12,16,22,0.72);border:1px solid rgba(255,255,255,0.16);' +
+      'border-left:3px solid #7fd0ff;border-radius:4px;padding:6px 12px;text-shadow:0 1px 2px #000;';
+    document.body.appendChild(pill);
+    this._hud = pill;
+
+    const banner = document.createElement('div');
+    banner.id = 'ai-wave-banner';
+    banner.style.cssText =
+      'position:fixed;left:50%;top:18%;transform:translate(-50%,0);z-index:24;pointer-events:none;' +
+      'font-family:ui-monospace,Consolas,monospace;font-size:18px;font-weight:800;letter-spacing:2px;' +
+      'color:#f4f7fb;background:rgba(12,16,22,0.82);border:1px solid rgba(255,255,255,0.2);' +
+      'border-bottom:3px solid #7fd0ff;border-radius:4px;padding:10px 22px;text-shadow:0 1px 3px #000;' +
+      'opacity:0;transition:opacity .2s;';
+    document.body.appendChild(banner);
+    this._banner = banner;
+
+    this._updateHud();
+  }
+
+  _updateHud() {
+    if (!this._hud) return;
+    const total = this.soldiers.length;
+    const alive = this._aliveCount();
+    const text = this._intermissionT > 0
+      ? `WAVE ${this.wave} CLEARED · NEXT ${this._intermissionT.toFixed(1)}s · SCORE ${this.score}`
+      : `WAVE ${this.wave} · ${alive}/${total} LEFT · SCORE ${this.score}`;
+    if (text !== this._lastHudText) {
+      this._lastHudText = text;
+      this._hud.textContent = text;
+    }
+  }
+
+  _showBanner(text, duration) {
+    if (!this._banner) return;
+    this._banner.textContent = text;
+    this._banner.style.opacity = '1';
+    this._bannerT = duration;
   }
 
   // ----------------------------------------------------------------------
@@ -242,13 +362,27 @@ export class AiSystem {
 
   fixedUpdate(h, ctx) {
     if (ctx.config.shot) return; // frozen rig: captures stay bit-identical
+    if (this._intermissionT > 0) {
+      this._intermissionT -= h;
+      if (this._intermissionT <= 0) {
+        this._intermissionT = 0;
+        this._nextWave();
+      }
+      return;
+    }
+    if (ctx.get('player').dead) {
+      this._grace = SPAWN_GRACE;
+      for (const s of this.soldiers) if (s.state === 'fire') s.state = 'hold';
+    } else {
+      this._grace -= h;
+    }
     for (const s of this.soldiers) this._fixedStep(s, h, ctx);
   }
 
   _fixedStep(s, h, ctx) {
     if (s.dead) return;
     const p = ctx.get('player');
-    s.eye.set(s.pos.x, 1.5, s.pos.z);
+    s.eye.set(s.pos.x, s.pos.y + 1.5, s.pos.z);
     s.toPlayer.set(p.pos.x, p.pos.y + 1.5, p.pos.z).sub(s.eye);
     const dist = s.toPlayer.length();
     const wantYaw = Math.atan2(s.toPlayer.x, s.toPlayer.z);
@@ -261,6 +395,7 @@ export class AiSystem {
       if (d < 0.8 || s.advanceT > 14) {
         s.state = 'hold';
         s.advanceT = 0;
+        s.noLosT = 0;
       } else {
         s.fwd.divideScalar(Math.max(d, 1e-5));
         s.vel.x = s.fwd.x * MOVE_SPEED;
@@ -272,11 +407,32 @@ export class AiSystem {
       s.vel.z = 0;
       s.animSpeed = 0;
       const los = this._los(s);
-      if (s.state === 'hold' && los && dist < MAX_RANGE && !ctx.get('player').dead) {
+      if (s.state === 'hold' && los && dist < MAX_RANGE && !ctx.get('player').dead && this._grace <= 0) {
         s.state = 'fire';
-        s.fireT = 0;
+        s.fireT = -Math.max(0.25, REACTION - (this.wave - 1) * 0.06);
         s.burstLeft = BURST_MIN + Math.floor(this.rng.nextFloat() * (BURST_MAX - BURST_MIN + 1));
         s.pauseT = 0;
+        s.noLosT = 0;
+      } else if (s.state === 'hold' && !los && !p.dead && this._grace <= 0) {
+        // Reposition toward a cover point closer to the player if stuck without LOS
+        s.noLosT += h;
+        if (s.noLosT > 3.5) {
+          s.noLosT = 0;
+          const covers = ctx.config.map === 'arena' ? ARENA_COVER : COVER_POINTS;
+          let nextCover = null;
+          let bestScore = (s.pos.x - p.pos.x) ** 2 + (s.pos.z - p.pos.z) ** 2;
+          for (const c of covers) {
+            if (c === s.cover || this._coverUsed(c)) continue;
+            const dPlayer = (c.x - p.pos.x) ** 2 + (c.z - p.pos.z) ** 2;
+            if (dPlayer < bestScore) {
+              bestScore = dPlayer;
+              nextCover = c;
+            }
+          }
+          s.cover = nextCover || { x: p.pos.x, z: p.pos.z };
+          s.state = 'advance';
+          s.advanceT = 0;
+        }
       } else if (s.state === 'fire') {
         s.fireT += h;
         if (s.burstLeft > 0 && s.fireT >= ROUND_INTERVAL) {
@@ -334,16 +490,18 @@ export class AiSystem {
 
   _fireRound(s, ctx, dist) {
     const rng = this.rng;
-    const spread = Math.min(0.05, 0.006 + dist * 0.0008);
+    const aimScale = Math.max(0.55, 1 - (this.wave - 1) * 0.07);
+    const spread = Math.min(0.05, (0.006 + dist * 0.0008) * aimScale);
     const a = rng.nextFloat() * Math.PI * 2;
     const r = Math.sqrt(rng.nextFloat()) * spread;
-    s.muzzle.set(s.pos.x + Math.sin(s.outer.rotation.y) * 0.5, 1.45, s.pos.z + Math.cos(s.outer.rotation.y) * 0.5);
+    s.muzzle.set(s.pos.x + Math.sin(s.outer.rotation.y) * 0.5, s.pos.y + 1.45, s.pos.z + Math.cos(s.outer.rotation.y) * 0.5);
     const p = ctx.get('player');
     this._end.set(p.pos.x + Math.cos(a) * r * dist, p.pos.y + 1.5, p.pos.z + Math.sin(a) * r * dist);
     ctx.events.emit('bullet:tracer', { from: s.muzzle, to: this._end, speed: 700 });
     ctx.events.emit('actor:fire', { origin: s.muzzle }); // you hear where they shoot from
 
-    const onTarget = this._los(s) && dist < MAX_RANGE && rng.nextFloat() > 0.22;
+    const missChance = Math.max(0.08, 0.22 - (this.wave - 1) * 0.025);
+    const onTarget = this._los(s) && dist < MAX_RANGE && rng.nextFloat() > missChance;
     if (onTarget) {
       const dmg = 8 + Math.floor(rng.nextFloat() * 4);
       ctx.events.emit('damage:dealt', {
@@ -359,6 +517,11 @@ export class AiSystem {
   update(dt, ctx) {
     if (ctx.config.shot) return; // frozen rig
     for (const s of this.soldiers) this._animate(s, dt);
+    if (this._intermissionT > 0) this._updateHud();
+    if (this._bannerT > 0) {
+      this._bannerT -= dt;
+      if (this._bannerT <= 0 && this._banner) this._banner.style.opacity = '0';
+    }
   }
 
   _animate(s, dt) {
@@ -366,7 +529,7 @@ export class AiSystem {
       s.deathT += dt;
       const k = Math.min(1, s.deathT / 0.45);
       s.outer.rotation.x = -k * Math.PI / 2;
-      s.outer.position.y = -k * 0.85;
+      s.outer.position.y = s.pos.y - k * 0.85;
       if (s.deathT > 4) s.outer.visible = false;
       return;
     }
@@ -383,9 +546,17 @@ export class AiSystem {
     this._subs.length = 0;
     for (const s of this.soldiers) {
       this.scene.remove(s.outer);
-      this.physics.removeDynamic(s.box);
+      if (!s.dead) this.physics.removeDynamic(s.box);
     }
     this.soldiers.length = 0;
+    if (this._hud) {
+      this._hud.remove();
+      this._hud = null;
+    }
+    if (this._banner) {
+      this._banner.remove();
+      this._banner = null;
+    }
   }
 }
 

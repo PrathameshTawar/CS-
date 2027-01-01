@@ -19,7 +19,7 @@ function memoryStorage() {
 
 test('defaults match the game before there were settings', () => {
   const c = settingsToConfig(DEFAULT_SETTINGS, new URLSearchParams());
-  assert.equal(c.mouseSensitivity, 0.0022);
+  assert.equal(c.mouseSensitivity, 0.00045);
   assert.equal(c.fov, 70);
   assert.equal(c.volume, 0.8);
   assert.equal(c.quality, null, 'auto: picked by hardware');
