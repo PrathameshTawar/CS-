@@ -18,7 +18,15 @@
 
 import * as THREE from 'three';
 import { createSoldier, poseSoldier } from '../characters/soldier.js';
+import { lockPointer } from '../core/input.js';
 
+// Difficulty scales reaction time, damage and enemies per wave.
+// Normal matches the original single-player numbers.
+export const DIFFICULTY_PRESETS = {
+  easy: { reaction: 1.5, damage: 0.65, count: 4 },
+  normal: { reaction: 1.0, damage: 1.0, count: 6 },
+  hard: { reaction: 0.65, damage: 1.35, count: 8 },
+};
 const SOLDIER_COUNT = 6;
 const BURST_MIN = 3;
 const BURST_MAX = 6;
@@ -84,6 +92,9 @@ export class AiSystem {
     this._hud = null;
     this._banner = null;
     this._lastHudText = '';
+    this._gameOver = false;
+    this._gameOverEl = null;
+    this._diff = DIFFICULTY_PRESETS[ctx.config.difficulty] || DIFFICULTY_PRESETS.easy;
 
     const materials = ctx.get('materials');
     const tint = this.rng.pick([0x525a3c, 0x5a5240, 0x4a4a3e, 0x3f4634, 0x55472f, 0x4b4f43]);
@@ -119,9 +130,10 @@ export class AiSystem {
         cands[j] = tmp;
       }
     }
+    const count = this._diff?.count || SOLDIER_COUNT;
     let placed = 0;
     for (const cand of cands) {
-      if (placed >= SOLDIER_COUNT) break;
+      if (placed >= count) break;
       // the ground is not at y=0 on every map (the plaza paving tops out at 0.4)
       const down = this.physics.raycastStatic({ x: cand.x, y: 1, z: cand.z }, { x: 0, y: -1, z: 0 }, 2);
       const floor = down.hit ? 1 - down.distance : 0;
@@ -256,7 +268,82 @@ export class AiSystem {
           if (killed) this._kill(s, c, new THREE.Vector3(c.x - at.x, 1, c.z - at.z).normalize(), false);
         }
       }),
+      // single player: enemy fire killed us -> game over (falls still respawn)
+      e.on('player:died', (p) => {
+        if (p && p.cause === 'enemy') this._showGameOver();
+      }),
     );
+  }
+
+  get gameOver() {
+    return this._gameOver;
+  }
+
+  _showGameOver() {
+    if (this._gameOver) return;
+    this._gameOver = true;
+    let best = 0;
+    try {
+      best = Number(localStorage.getItem('ow_best_score')) || 0;
+    } catch {
+      best = 0;
+    }
+    if (this.score > best) {
+      best = this.score;
+      try {
+        localStorage.setItem('ow_best_score', String(best));
+      } catch {
+        // storage unavailable: the score still shows for this run
+      }
+    }
+    if (this._gameOverEl) {
+      const out = (k) => this._gameOverEl.querySelector(`[data-over="${k}"]`);
+      out('wave').textContent = String(this.wave);
+      out('score').textContent = String(this.score);
+      out('best').textContent = String(best);
+      this._gameOverEl.style.display = 'flex';
+    }
+    if (document.pointerLockElement) document.exitPointerLock();
+  }
+
+  // Play again: back to wave 1 with a fresh player.
+  restart() {
+    this._gameOver = false;
+    if (this._gameOverEl) this._gameOverEl.style.display = 'none';
+    this.wave = 1;
+    this.score = 0;
+    this.kills = 0;
+    this._intermissionT = 0;
+    this._bannerT = 0;
+    for (const s of this.soldiers) {
+      this.scene.remove(s.outer);
+      if (!s.dead) this.physics.removeDynamic(s.box);
+    }
+    this.soldiers.length = 0;
+    this._spawnSoldiers();
+    this._grace = SPAWN_GRACE;
+    const p = this.ctx.get('player');
+    if (p && p.respawn) p.respawn();
+    // fresh deploy gear: default weapons, full ammo, no grenades
+    const w = this.ctx.peek('weapons');
+    if (w && w.reset) w.reset();
+    const g = this.ctx.peek('grenades');
+    if (g && g.reset) g.reset();
+    if (this.ctx.input && this.ctx.input.clearAds) this.ctx.input.clearAds();
+    if (!this.ctx.config.shot) {
+      this._showBanner('WAVE 1', 2.0);
+      lockPointer(this.ctx.canvas);
+    }
+    this._updateHud();
+  }
+
+  // Main menu from the game-over screen: hide the overlay and show the
+  // start menu. The next deploy reloads into a fresh run.
+  _mainMenu() {
+    if (this._gameOverEl) this._gameOverEl.style.display = 'none';
+    const ui = this.ctx.peek('ui');
+    const menu = ui && ui.menu;
+    if (menu && menu.returnToMainMenu) menu.returnToMainMenu();
   }
 
   _soldierAt(point) {
@@ -333,6 +420,36 @@ export class AiSystem {
     document.body.appendChild(banner);
     this._banner = banner;
 
+    const over = document.createElement('div');
+    over.id = 'ai-game-over';
+    over.style.cssText =
+      'position:fixed;inset:0;z-index:90;display:none;align-items:center;justify-content:center;' +
+      'background:radial-gradient(circle at center,rgba(28,8,8,0.82) 0%,rgba(4,6,10,0.94) 100%);' +
+      'font-family:ui-monospace,Consolas,monospace;color:#f4f7fb;text-align:center;';
+    over.innerHTML =
+      '<div style="padding:30px 44px;background:rgba(14,18,26,.92);border:1px solid rgba(255,90,90,.45);' +
+      'border-radius:8px;box-shadow:0 20px 60px rgba(0,0,0,.8);">' +
+      '<div style="font-size:12px;letter-spacing:4px;color:#f87171;font-weight:700;">GAME OVER</div>' +
+      '<div style="font-size:38px;font-weight:800;letter-spacing:6px;margin:8px 0 22px;">YOU DIED</div>' +
+      '<div style="display:flex;gap:34px;justify-content:center;margin-bottom:24px;">' +
+      '<div><div style="font-size:10px;letter-spacing:2px;color:#8da2c0;">WAVE</div><div data-over="wave" style="font-size:26px;font-weight:800;"></div></div>' +
+      '<div><div style="font-size:10px;letter-spacing:2px;color:#8da2c0;">SCORE</div><div data-over="score" style="font-size:26px;font-weight:800;"></div></div>' +
+      '<div><div style="font-size:10px;letter-spacing:2px;color:#8da2c0;">BEST SCORE</div><div data-over="best" style="font-size:26px;font-weight:800;"></div></div>' +
+      '</div>' +
+      '<div style="display:flex;gap:12px;justify-content:center;">' +
+      '<button type="button" data-over="again" style="padding:12px 34px;font:800 14px ui-monospace,Consolas,monospace;' +
+      'letter-spacing:2px;color:#fff;background:linear-gradient(90deg,#2563eb,#1d4ed8);border:1px solid #60a5fa;' +
+      'border-radius:6px;cursor:pointer;">PLAY AGAIN</button>' +
+      '<button type="button" data-over="menu" style="padding:12px 34px;font:800 14px ui-monospace,Consolas,monospace;' +
+      'letter-spacing:2px;color:#e8eef5;background:rgba(30,38,52,.9);border:1px solid rgba(255,255,255,.28);' +
+      'border-radius:6px;cursor:pointer;">MAIN MENU</button>' +
+      '</div>' +
+      '</div>';
+    document.body.appendChild(over);
+    this._gameOverEl = over;
+    over.querySelector('[data-over="again"]').addEventListener('click', () => this.restart());
+    over.querySelector('[data-over="menu"]').addEventListener('click', () => this._mainMenu());
+
     this._updateHud();
   }
 
@@ -362,6 +479,7 @@ export class AiSystem {
 
   fixedUpdate(h, ctx) {
     if (ctx.config.shot) return; // frozen rig: captures stay bit-identical
+    if (this._gameOver) return; // game-over screen: world stays put until Play again
     if (this._intermissionT > 0) {
       this._intermissionT -= h;
       if (this._intermissionT <= 0) {
@@ -409,7 +527,7 @@ export class AiSystem {
       const los = this._los(s);
       if (s.state === 'hold' && los && dist < MAX_RANGE && !ctx.get('player').dead && this._grace <= 0) {
         s.state = 'fire';
-        s.fireT = -Math.max(0.25, REACTION - (this.wave - 1) * 0.06);
+        s.fireT = -Math.max(0.25, REACTION * this._diff.reaction - (this.wave - 1) * 0.06);
         s.burstLeft = BURST_MIN + Math.floor(this.rng.nextFloat() * (BURST_MAX - BURST_MIN + 1));
         s.pauseT = 0;
         s.noLosT = 0;
@@ -503,7 +621,7 @@ export class AiSystem {
     const missChance = Math.max(0.08, 0.22 - (this.wave - 1) * 0.025);
     const onTarget = this._los(s) && dist < MAX_RANGE && rng.nextFloat() > missChance;
     if (onTarget) {
-      const dmg = 8 + Math.floor(rng.nextFloat() * 4);
+      const dmg = Math.max(1, Math.round((8 + Math.floor(rng.nextFloat() * 4)) * this._diff.damage));
       ctx.events.emit('damage:dealt', {
         target: 'player',
         amount: dmg,
@@ -556,6 +674,10 @@ export class AiSystem {
     if (this._banner) {
       this._banner.remove();
       this._banner = null;
+    }
+    if (this._gameOverEl) {
+      this._gameOverEl.remove();
+      this._gameOverEl = null;
     }
   }
 }

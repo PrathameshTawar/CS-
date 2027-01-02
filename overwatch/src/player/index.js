@@ -79,6 +79,7 @@ export class PlayerSystem {
     this.serverAuthority = false;
     this.frozen = false;
     this._deathT = 0;
+    this._deathCause = null; // 'enemy' (game over) or 'fall' (respawn)
     this._respawnAt = new THREE.Vector3(sx, 60, sz);
     this._subs = [];
     const e = ctx.events;
@@ -91,7 +92,13 @@ export class PlayerSystem {
           from: p.point ? { x: p.point.x, y: p.point.y, z: p.point.z } : null,
           health: this.health,
         });
-        if (this.health <= 0) this.dead = true;
+        if (this.health <= 0) {
+          this.dead = true;
+          this._deathCause = 'enemy';
+          this._deathT = 0;
+          // single player: the AI shows a game-over screen instead of respawning
+          if (!this.serverAuthority) e.emit('player:died', { cause: 'enemy' });
+        }
       }),
     );
   }
@@ -124,6 +131,7 @@ export class PlayerSystem {
       const amount = this.health;
       this.health = 0;
       this.dead = true;
+      this._deathCause = 'fall';
       ctx.events.emit('damage:taken', { amount, from: null, health: 0 });
       ctx.events.emit('player:kill', { killer: null, victim: 'YOU', headshot: false, byMe: false, onMe: true });
     }
@@ -140,6 +148,7 @@ export class PlayerSystem {
         ctx.events.emit('damage:taken', { amount: damage, from: null, health: this.health });
         if (this.health <= 0) {
           this.dead = true;
+          this._deathCause = 'fall';
           ctx.events.emit('player:kill', { killer: null, victim: 'YOU', headshot: false, byMe: false, onMe: true, fall: true });
         }
       }
@@ -184,16 +193,11 @@ export class PlayerSystem {
 
     // death / respawn (online, the server respawns us)
     if (this.dead) {
+      // killed by an enemy in single player: wait for the game-over screen's
+      // Play again button
+      if (!this.serverAuthority && this._deathCause === 'enemy') return;
       this._deathT += dt;
-      if (this._deathT > 3 && !this.serverAuthority) {
-        this.dead = false;
-        this.health = 100;
-        this._deathT = 0;
-        this.pos.copy(this._respawnAt);
-        this.vel.set(0, 0, 0);
-        this.vy = 0;
-        this._settle = true;
-      }
+      if (this._deathT > 3 && !this.serverAuthority) this.respawn();
       return;
     }
     const inp = ctx.input;
@@ -295,6 +299,19 @@ export class PlayerSystem {
   }
 
   // ---- public API for weapons / fx ----
+
+  // Back to the spawn point at full health (fall respawn, or Play again).
+  respawn() {
+    this.dead = false;
+    this.health = 100;
+    this._deathT = 0;
+    this._deathCause = null;
+    this.pos.copy(this._respawnAt);
+    this.vel.set(0, 0, 0);
+    this.vy = 0;
+    this._settle = true;
+    this.pitch = 0;
+  }
 
   applyRecoil(pitch, yaw, roll = 0) {
     this._recoilPitch += pitch;

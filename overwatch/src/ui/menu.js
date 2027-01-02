@@ -30,6 +30,7 @@ export class MenuManager {
     this._el = null;
     this._pauseEl = null;
     this._subs = [];
+    this._needsFreshRun = false; // came back from a run: deploy reloads even if params match
 
     // Load saved preferences. Storage can be unavailable (private windows,
     // blocked site data) and then throws: fall back to defaults rather than
@@ -48,6 +49,7 @@ export class MenuManager {
       mode: saved('ow_mode') || 'bomb',
       room: saved('ow_room') || 'public',
       time: saved('ow_time') || (ctx.config.timeOfDay || 'golden'),
+      diff: saved('ow_diff') || 'easy', // single player difficulty
       bots: saved('ow_bots') !== '0', // matches you start fill empty seats with bots
     };
   }
@@ -60,6 +62,7 @@ export class MenuManager {
       localStorage.setItem('ow_mode', this.prefs.mode);
       localStorage.setItem('ow_room', this.prefs.room);
       localStorage.setItem('ow_time', this.prefs.time);
+      localStorage.setItem('ow_diff', this.prefs.diff);
       localStorage.setItem('ow_bots', this.prefs.bots ? '1' : '0');
     } catch {
       // localStorage may be disabled
@@ -440,6 +443,15 @@ export class MenuManager {
             </div>
           </div>
 
+          <div class="ow-field-group">
+            <label class="ow-field-label">Difficulty</label>
+            <div class="ow-options-grid" style="grid-template-columns:repeat(3,1fr)">
+              <div class="ow-opt-btn ${this.prefs.diff === 'easy' ? 'active' : ''}" data-diff="easy">Easy</div>
+              <div class="ow-opt-btn ${this.prefs.diff === 'normal' ? 'active' : ''}" data-diff="normal">Normal</div>
+              <div class="ow-opt-btn ${this.prefs.diff === 'hard' ? 'active' : ''}" data-diff="hard">Hard</div>
+            </div>
+          </div>
+
           <button class="ow-primary-btn" id="sp-deploy-btn">DEPLOY MISSION</button>
         </div>
 
@@ -653,6 +665,16 @@ export class MenuManager {
       });
     });
 
+    // Single player difficulty
+    this._el.querySelectorAll('.ow-opt-btn[data-diff]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this._el.querySelectorAll('.ow-opt-btn[data-diff]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        this.prefs.diff = btn.dataset.diff;
+        this.savePrefs();
+      });
+    });
+
     // Multiplayer mode choice
     const modeCards = this._el.querySelectorAll('[data-mode]');
     for (const card of modeCards) {
@@ -724,9 +746,11 @@ export class MenuManager {
     });
 
     let lastPauseToggle = 0;
+    const gameOver = () => Boolean(this.ctx.peek('ai') && this.ctx.peek('ai').gameOver);
     const triggerPause = () => {
       if (this.isOpen || this.isPauseOpen) return;
       if (window.__owPhase !== 'running') return;
+      if (gameOver()) return; // dead single player: the game-over screen owns the mouse
       lastPauseToggle = performance.now();
       this.showPauseMenu();
     };
@@ -753,7 +777,7 @@ export class MenuManager {
       const isLocked = document.pointerLockElement === this.ctx.canvas;
       // the buy menu releases the mouse on purpose: that's not a pause
       const buying = this.ctx.peek('buy') && this.ctx.peek('buy').open;
-      if (wasLocked && !isLocked && !this.isOpen && !this.isPauseOpen && !buying && window.__owPhase === 'running') {
+      if (wasLocked && !isLocked && !this.isOpen && !this.isPauseOpen && !buying && !gameOver() && window.__owPhase === 'running') {
         triggerPause();
       }
       wasLocked = isLocked;
@@ -772,6 +796,13 @@ export class MenuManager {
     if (single) this.ctx.time.state.scale = 0;
     await showControls({ play, canvas: this.ctx.canvas });
     if (single && !this.isOpen && !this.isPauseOpen) this.ctx.time.state.scale = 1;
+  }
+
+  // Back to the start menu from a run (game-over "Main Menu").
+  // The next single-player deploy starts a fresh run, never the old session.
+  returnToMainMenu() {
+    this._needsFreshRun = true;
+    this.showStartMenu();
   }
 
   showStartMenu() {
@@ -835,12 +866,15 @@ export class MenuManager {
     url.searchParams.set('play', '1');
     url.searchParams.set('map', this.prefs.map);
     url.searchParams.set('time', this.prefs.time);
+    url.searchParams.set('diff', this.prefs.diff);
 
     // If current loaded session already matches, simply hide start menu and engage
     if (
       this.ctx.config.map === this.prefs.map &&
       this.ctx.config.timeOfDay === this.prefs.time &&
-      !this.ctx.config.server
+      this.ctx.config.difficulty === this.prefs.diff &&
+      !this.ctx.config.server &&
+      !this._needsFreshRun
     ) {
       this.hideStartMenu();
       window.history.replaceState({}, '', url.href);
@@ -853,7 +887,8 @@ export class MenuManager {
     }
 
     // Otherwise reload into clean state with selected parameters
-    location.href = url.href;
+    if (url.href === location.href) location.reload();
+    else location.href = url.href;
   }
 
   // `map`: an existing room's map (saves a reload); `private`: a new room

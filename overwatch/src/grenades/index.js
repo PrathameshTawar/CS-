@@ -93,6 +93,29 @@ export class GrenadeSystem {
     this._local[type] = Math.min(GRENADES[type].max, this._local[type] + 1);
   }
 
+  // Back to a fresh deploy: no grenades carried, nothing in the air,
+  // no smoke, fire or flash left over.
+  reset() {
+    for (let i = this._flights.length - 1; i >= 0; i--) this._removeFlight(i);
+    for (const sm of this._smokes) {
+      this.ctx.scene.remove(sm.group);
+      for (const s of sm.sprites) s.material.dispose();
+    }
+    this._smokes.length = 0;
+    for (const b of this._booms) {
+      this.ctx.scene.remove(b.sphere);
+      b.sphere.geometry.dispose();
+      b.sphere.material.dispose();
+    }
+    this._booms.length = 0;
+    this._local = { he: 0, flash: 0, smoke: 0 };
+    this._pending.clear();
+    this._blind = 0;
+    this._blindMax = 0;
+    this._lastThrow = -Infinity;
+    if (this._white) this._white.style.opacity = '0';
+  }
+
   canThrow() {
     return this.ctx.time.state.raw - this._lastThrow >= MIN_THROW_INTERVAL && !this.player.dead && !this.player.frozen;
   }

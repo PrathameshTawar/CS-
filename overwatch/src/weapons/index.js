@@ -600,6 +600,38 @@ export class WeaponSystem {
     if (draw >= 0) this.switchTo(draw, true);
   }
 
+  // Back to a fresh deploy: default loadout, full ammo, primary in hand,
+  // no reload, grenade or recoil in progress.
+  reset() {
+    this.loadout = [makeGun(DEFAULT_PRIMARY), makeGun(DEFAULT_SECONDARY)];
+    this.slot = PRIMARY;
+    this.grenadeOut = false;
+    this.grenadeType = null;
+    this._throwT = -1;
+    this.reloading = false;
+    this._reloadT = 0;
+    this._inspectT = -1;
+    this._magOut = false;
+    this._drawT = Infinity;
+    this._fireCd = 0;
+    this._spread = 0;
+    this.ads = 0;
+    this._adsTarget = 0;
+    this.scoped = false;
+    this._flashT = 0;
+    for (const k of Object.keys(this._k)) this._k[k] = 0;
+    this._sway.x = 0;
+    this._sway.y = 0;
+    this._sway.tx = 0;
+    this._sway.ty = 0;
+    if (this._flashMats) for (const m of this._flashMats) m.opacity = 0;
+    if (this._flashLight) this._flashLight.intensity = 0;
+    if (this._scopeEl) this._scopeEl.style.display = 'none';
+    this.ctx.input.clearAds();
+    this._showModel();
+    this._updateHud();
+  }
+
   // Single player: a weapon from the buy menu, free.
   give(id) {
     const slot = WEAPONS[id].slot;

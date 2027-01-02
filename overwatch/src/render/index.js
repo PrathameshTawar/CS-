@@ -163,6 +163,7 @@ export class RenderSystem {
       type: THREE.HalfFloatType,
       depthBuffer: true,
       stencilBuffer: false,
+      samples: q.msaa || 0, // 4x MSAA on medium and above
     });
     this.depthTexture = new THREE.DepthTexture(sw, sh, THREE.UnsignedIntType);
     this.depthTexture.format = THREE.DepthFormat;

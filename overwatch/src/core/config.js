@@ -17,6 +17,7 @@ export const QUALITY_PRESETS = {
     volumetrics: false,
     motionBlur: false,
     bloom: true,
+    msaa: 0,
     particleBudget: 20000,
     decalBudget: 48,
     maxLights: 6,
@@ -35,6 +36,7 @@ export const QUALITY_PRESETS = {
     volumetrics: false,
     motionBlur: false,
     bloom: true,
+    msaa: 4,
     particleBudget: 60000,
     decalBudget: 96,
     maxLights: 8,
@@ -53,6 +55,7 @@ export const QUALITY_PRESETS = {
     volumetrics: false,
     motionBlur: true,
     bloom: true,
+    msaa: 4,
     particleBudget: 120000,
     decalBudget: 160,
     maxLights: 10,
@@ -71,6 +74,7 @@ export const QUALITY_PRESETS = {
     volumetrics: true,
     motionBlur: true,
     bloom: true,
+    msaa: 4,
     particleBudget: 200000,
     decalBudget: 256,
     maxLights: 12,
@@ -99,6 +103,15 @@ export function resolveConfig() {
   const timeOfDay = (url.searchParams.get('time') || 'golden').toLowerCase();
   const seed = Number(url.searchParams.get('seed')) || 0x5eed1234;
   const shot = (url.searchParams.get('shot') || '').toLowerCase();
+  // Single-player difficulty: URL wins, then the menu's saved choice (ow_diff)
+  let savedDiff = null;
+  try {
+    savedDiff = globalThis.localStorage ? globalThis.localStorage.getItem('ow_diff') : null;
+  } catch {
+    savedDiff = null;
+  }
+  const diffRaw = (url.searchParams.get('diff') || savedDiff || 'easy').toLowerCase();
+  const difficulty = ['easy', 'normal', 'hard'].includes(diffRaw) ? diffRaw : 'easy';
   return {
     q: QUALITY_PRESETS[quality],
     quality,
@@ -116,6 +129,7 @@ export function resolveConfig() {
     invertY: settings.invertY,
     volume: settings.volume,
     showStats: settings.showStats,
+    difficulty,
     bloomStrength: Number(url.searchParams.get('bloom')) || 1.0,
     debug: url.searchParams.has('debug'),
     // Multiplayer: `?server=ws://host:8787` joins a server (see server/);
