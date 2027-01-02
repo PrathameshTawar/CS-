@@ -45,6 +45,81 @@ const BLOOM_SCALE = 0.05;
 const GRENADE_DRAW = 0.35; // s to take a grenade out
 const THROW_ANIM = 0.35; // s of throwing motion // shared/weapons.js spread units -> radians
 
+// Per-weapon gunplay feel. These scale only client-side presentation
+// (viewmodel spring, camera kick, shake, FOV punch, muzzle flash); the shared
+// bullet trace and the server-side hitboxes are untouched.
+const PUNCH = {
+  pistol: { view: 1.0, cam: 1.0, roll: 0.55, shake: 0.3, fov: 0.5, flash: 1.0 },
+  heavy: { view: 1.45, cam: 1.25, roll: 0.9, shake: 0.62, fov: 0.95, flash: 1.45 },
+  smg: { view: 0.8, cam: 0.85, roll: 0.35, shake: 0.24, fov: 0.4, flash: 0.9 },
+  rifle: { view: 1.35, cam: 1.45, roll: 0.85, shake: 0.48, fov: 0.95, flash: 1.35 },
+  sniper: { view: 1.75, cam: 1.45, roll: 1.15, shake: 0.9, fov: 1.65, flash: 1.9 },
+};
+
+// Procedural flash textures: a soft core, a four-point star and a long streak.
+function makeFlashTexture(kind) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  if (kind === 'star') {
+    g.translate(64, 64);
+    for (let i = 0; i < 4; i++) {
+      g.save();
+      g.rotate((i * Math.PI) / 2);
+      const grad = g.createLinearGradient(0, 0, 0, -62);
+      grad.addColorStop(0, 'rgba(255,255,255,1)');
+      grad.addColorStop(0.3, 'rgba(255,225,160,0.85)');
+      grad.addColorStop(0.7, 'rgba(255,140,40,0.35)');
+      grad.addColorStop(1, 'rgba(255,90,20,0)');
+      g.fillStyle = grad;
+      g.beginPath();
+      g.moveTo(-5, 0);
+      g.lineTo(0, -62);
+      g.lineTo(5, 0);
+      g.closePath();
+      g.fill();
+      g.restore();
+    }
+    const core = g.createRadialGradient(0, 0, 0, 0, 0, 22);
+    core.addColorStop(0, 'rgba(255,255,255,1)');
+    core.addColorStop(0.45, 'rgba(255,225,160,0.7)');
+    core.addColorStop(1, 'rgba(255,150,50,0)');
+    g.fillStyle = core;
+    g.fillRect(-32, -32, 64, 64);
+  } else if (kind === 'streak') {
+    const grad = g.createLinearGradient(0, 64, 128, 64);
+    grad.addColorStop(0, 'rgba(255,120,30,0)');
+    grad.addColorStop(0.35, 'rgba(255,200,110,0.75)');
+    grad.addColorStop(0.5, 'rgba(255,255,255,1)');
+    grad.addColorStop(0.65, 'rgba(255,200,110,0.75)');
+    grad.addColorStop(1, 'rgba(255,120,30,0)');
+    g.fillStyle = grad;
+    g.beginPath();
+    g.moveTo(0, 64);
+    g.quadraticCurveTo(64, 40, 128, 64);
+    g.quadraticCurveTo(64, 88, 0, 64);
+    g.fill();
+  } else {
+    const grad = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+    grad.addColorStop(0, 'rgba(255,255,255,1)');
+    grad.addColorStop(0.22, 'rgba(255,235,185,0.95)');
+    grad.addColorStop(0.5, 'rgba(255,155,50,0.55)');
+    grad.addColorStop(1, 'rgba(255,90,20,0)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 128, 128);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function todFlash(tod) {
+  if (tod === 'night') return { color: 0xff8f32, tint: 0xffffff, range: 13, mult: 1.9 };
+  if (tod === 'golden') return { color: 0xffb45c, tint: 0xffe2b8, range: 9, mult: 1.25 };
+  if (tod === 'dusk') return { color: 0xff9a4a, tint: 0xffd6a6, range: 10, mult: 1.45 };
+  return { color: 0xffb366, tint: 0xfff2dc, range: 8, mult: 1.0 };
+}
+
 export class WeaponSystem {
   static id = 'weapons';
   static deps = ['player', 'physics', 'sky', 'render'];
@@ -75,7 +150,7 @@ export class WeaponSystem {
     this._magOut = false;
 
     // viewmodel springs (second-order damped springs for recoil)
-    this._k = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0 };
+    this._k = { x: 0, y: 0, z: 0, r: 0, vx: 0, vy: 0, vz: 0, vr: 0 };
     this._sway = { x: 0, y: 0, tx: 0, ty: 0 };
     this._bobPhase = 0;
     this._sprintT = 0;
@@ -356,35 +431,33 @@ export class WeaponSystem {
   }
 
   _buildMuzzleFlash() {
-    // radial flash sprite + a point light that pulses
-    const c = document.createElement('canvas');
-    c.width = c.height = 64;
-    const g = c.getContext('2d');
-    const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
-    grad.addColorStop(0, 'rgba(255,255,255,1)');
-    grad.addColorStop(0.25, 'rgba(255,220,150,0.95)');
-    grad.addColorStop(0.55, 'rgba(255,140,40,0.5)');
-    grad.addColorStop(1, 'rgba(255,90,20,0)');
-    g.fillStyle = grad;
-    g.fillRect(0, 0, 64, 64);
-    const tex = new THREE.CanvasTexture(c);
-
-    this._flash = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: tex,
+    // layered procedural flash: soft core + rotating star + stretched streak,
+    // plus a time-of-day point light that pulses on the viewmodel.
+    this._flashTex = [makeFlashTexture('core'), makeFlashTexture('star'), makeFlashTexture('streak')];
+    const mkMat = (map) => this._mat(new THREE.SpriteMaterial({
+      map,
       blending: THREE.AdditiveBlending,
       depthTest: false,
       depthWrite: false,
       transparent: true,
       opacity: 0,
     }));
-    this._flash.position.set(0, 0.02, -0.55);
-    this._flash.scale.set(0.22, 0.22, 1);
-    this._root.add(this._flash);
+    this._flashGroup = new THREE.Group();
+    this._flashGroup.position.set(0, 0.02, -0.55);
+    this._root.add(this._flashGroup);
+    this._flashCore = new THREE.Sprite(mkMat(this._flashTex[0]));
+    this._flashCore.scale.set(0.22, 0.22, 1);
+    this._flashStar = new THREE.Sprite(mkMat(this._flashTex[1]));
+    this._flashStar.scale.set(0.36, 0.36, 1);
+    this._flashStreak = new THREE.Sprite(mkMat(this._flashTex[2]));
+    this._flashStreak.scale.set(0.62, 0.14, 1);
+    this._flashGroup.add(this._flashCore, this._flashStar, this._flashStreak);
+    this._flashSprites = [this._flashCore, this._flashStar, this._flashStreak];
+    this._flashMats = this._flashSprites.map((s) => s.material);
+    this._flash = this._flashCore; // kept for the rest/reload paths
 
-    const tod = this.ctx.config.timeOfDay;
-    const flashColor = tod === 'night' ? 0xff9a3c : tod === 'golden' ? 0xffbe6b : 0xffb060;
-    const flashRange = tod === 'night' ? 10 : 7;
-    this._flashLight = new THREE.PointLight(flashColor, 0, flashRange, 2);
+    const f = todFlash(this.ctx.config.timeOfDay);
+    this._flashLight = new THREE.PointLight(f.color, 0, f.range, 2);
     this._flashLight.position.set(0, 0.02, -0.55);
     this._root.add(this._flashLight);
   }
@@ -415,7 +488,7 @@ export class WeaponSystem {
     // sniper scope: black outside a circle, thin crosshair
     const scope = document.createElement('div');
     scope.style.cssText =
-      'position:fixed;inset:0;z-index:25;pointer-events:none;display:none;' +
+      'position:fixed;inset:0;z-index:24;pointer-events:none;display:none;' +
       'background:radial-gradient(circle at center,transparent 0,transparent 38vmin,#000 38.4vmin);';
     scope.innerHTML =
       '<div style="position:absolute;left:0;right:0;top:50%;height:1px;background:#000"></div>' +
@@ -491,6 +564,7 @@ export class WeaponSystem {
     this._drawT = 0;
     this._spread = 0;
     this._fireCd = 0;
+    this.ctx.input.clearAds();
     this._showModel();
     this.ctx.events.emit('weapon:switch', { slot, weapon: this.gun.id });
     return true;
@@ -537,7 +611,7 @@ export class WeaponSystem {
     const shown = this.grenadeOut ? this.grenadeType : this.gun.id;
     for (const [id, model] of Object.entries(this._models)) model.group.visible = id === shown;
     const model = this._models[shown];
-    this._flash.position.z = model.muzzleZ;
+    this._flashGroup.position.z = model.muzzleZ;
     this._flashLight.position.z = model.muzzleZ;
   }
 
@@ -552,24 +626,39 @@ export class WeaponSystem {
     this._fireCd = def.interval;
     this.ammo--;
 
-    // recoil: kick the viewmodel spring + push the camera
+    // recoil: kick the viewmodel spring + push the camera. Each weapon has a
+    // feel profile so the rifle and sniper punch harder; nothing here feeds
+    // back into the shared ballistics.
     const rng = this._fireRng;
-    const kick = def.recoil / 0.0045; // relative to the rifle
-    this._k.vx += (0.09 + rng.nextFloat() * 0.03) * Math.min(2.5, kick);
-    this._k.vy += (rng.nextFloat() - 0.5) * 0.02;
-    this._k.vz += 0.012 + rng.nextFloat() * 0.004;
-    this.player.applyRecoil(def.recoil + rng.nextFloat() * def.recoil / 3, (rng.nextFloat() - 0.5) * def.recoil * 0.9);
-    this.player.addShake(0.28);
-    this.player.addFovPunch(0.5);
+    const punch = PUNCH[def.id] || PUNCH.rifle;
+    const kick = Math.min(2.5, def.recoil / 0.0045); // relative to the rifle
+    this._k.vx += (0.09 + rng.nextFloat() * 0.03) * kick * punch.view;
+    this._k.vy += (rng.nextFloat() - 0.5) * 0.02 * punch.view;
+    this._k.vz += (0.012 + rng.nextFloat() * 0.004) * punch.view;
+    this._k.vr += ((rng.nextFloat() - 0.5) * 0.2 + punch.roll * 0.06) * kick * punch.view;
+    const camRecoil = def.recoil * punch.cam;
+    this.player.applyRecoil(
+      camRecoil + rng.nextFloat() * camRecoil / 3,
+      (rng.nextFloat() - 0.5) * camRecoil * 0.9,
+      (rng.nextFloat() - 0.5) * camRecoil * punch.roll,
+    );
+    this.player.addShake(punch.shake * (0.9 + rng.nextFloat() * 0.2));
+    this.player.addFovPunch(punch.fov * (0.9 + rng.nextFloat() * 0.2));
 
-    // muzzle flash (seeded scale, time-of-day aware intensity)
+    // muzzle flash: layered procedural sprites + time-of-day aware light
     const tod = this.ctx.config.timeOfDay;
-    const todMult = tod === 'night' ? 1.85 : tod === 'golden' ? 1.15 : 1.0;
-    this._flashT = 0.055;
-    this._flash.material.opacity = 0.96;
-    const s = 0.18 + rng.nextFloat() * 0.12;
-    this._flash.scale.set(s, s, 1);
-    this._flashLight.intensity = (60 + rng.nextFloat() * 40) * todMult;
+    const f = todFlash(tod);
+    this._flashT = 0.06;
+    const s = (0.18 + rng.nextFloat() * 0.12) * punch.flash;
+    this._flashCore.scale.set(s, s, 1);
+    this._flashStar.scale.set(s * 1.65, s * 1.65, 1);
+    this._flashStreak.scale.set(s * 3.0, s * 0.62, 1);
+    this._flashStar.material.rotation = rng.nextFloat() * Math.PI * 2;
+    this._flashStreak.material.rotation = (rng.nextFloat() - 0.5) * 0.5;
+    for (const m of this._flashMats) m.opacity = 0.96;
+    this._flashLight.color.setHex(f.color);
+    this._flashLight.distance = f.range;
+    this._flashLight.intensity = (78 + rng.nextFloat() * 44) * f.mult * punch.flash;
 
     // ballistics: ray with drop, surface-tagged hits
     const hit = this._trace(origin, dir);
@@ -641,7 +730,7 @@ export class WeaponSystem {
       this._root.position.copy(POSES[this.gun.id].rest);
       this._root.rotation.copy(REST_ROT);
       this.ads = 0;
-      this._flash.material.opacity = 0;
+      for (const m of this._flashMats) m.opacity = 0;
       this._flashLight.intensity = 0;
       return;
     }
@@ -667,7 +756,8 @@ export class WeaponSystem {
     }
     const def = this.def;
 
-    // ADS: RMB (or when inspecting/reloading/drawing, force out)
+    // ADS: right click toggles (forced out while inspecting/reloading/drawing)
+    if (p.dead) inp.clearAds();
     this._adsTarget = inp.ads && !this.reloading && this._inspectT < 0 && !this.drawing ? 1 : 0;
     this.ads += (this._adsTarget - this.ads) * Math.min(1, dt * 12);
     p.setAds(this.ads, def.adsFov);
@@ -754,14 +844,17 @@ export class WeaponSystem {
       if (this._inspectT > INSPECT_TIME) this._inspectT = -1;
     }
 
-    // decay flash
+    // decay flash (core dies fastest, star/streak linger a touch longer)
     this._flashT -= dt;
     if (this._flashT <= 0) {
-      this._flash.material.opacity = 0;
+      for (const m of this._flashMats) m.opacity = 0;
       this._flashLight.intensity = 0;
     } else {
-      this._flash.material.opacity = Math.max(0, this._flashT / 0.05) * 0.95;
-      this._flashLight.intensity *= Math.exp(-dt * 40);
+      const k = Math.max(0, this._flashT / 0.06);
+      this._flashCore.material.opacity = k * 0.98;
+      this._flashStar.material.opacity = k * k * 0.9;
+      this._flashStreak.material.opacity = k * 0.72;
+      this._flashLight.intensity *= Math.exp(-dt * 42);
     }
 
     this._animateViewmodel(dt, ctx);
@@ -774,6 +867,7 @@ export class WeaponSystem {
     const inp = ctx.input;
     const p = this.player;
     const g = ctx.peek('grenades');
+    inp.clearAds(); // no aiming with a grenade out
     this.ads += (0 - this.ads) * Math.min(1, dt * 12);
     p.setAds(this.ads, 52);
     this.scoped = false;
@@ -823,12 +917,17 @@ export class WeaponSystem {
     // recoil spring: second-order damped back to rest
     const k = 140;
     const c = 16;
-    this._k.vx += (-k * this._k.x - c * this._k.vx) * dt;
-    this._k.x += this._k.vx * dt;
-    this._k.vy += (-k * this._k.y - c * this._k.vy) * dt;
-    this._k.y += this._k.vy * dt;
-    this._k.vz += (-k * this._k.z - c * this._k.vz) * dt;
-    this._k.z += this._k.vz * dt;
+    for (let left = dt; left > 1e-6; left -= 1 / 60) { // see player/index.js
+      const h = Math.min(left, 1 / 60);
+      this._k.vx += (-k * this._k.x - c * this._k.vx) * h;
+      this._k.x += this._k.vx * h;
+      this._k.vy += (-k * this._k.y - c * this._k.vy) * h;
+      this._k.y += this._k.vy * h;
+      this._k.vz += (-k * this._k.z - c * this._k.vz) * h;
+      this._k.z += this._k.vz * h;
+      this._k.vr += (-k * this._k.r - c * this._k.vr) * h;
+      this._k.r += this._k.vr * h;
+    }
 
     // reload pose: weapon dips, mag drops, returns (timed to this weapon)
     let dip = 0;
@@ -908,7 +1007,7 @@ export class WeaponSystem {
     rot.set(
       REST_ROT.x + (ADS_ROT.x - REST_ROT.x) * ads + this._k.x * 1.1 + rotX + insp * 0.14 - sp * 0.15,
       REST_ROT.y + (ADS_ROT.y - REST_ROT.y) * ads + this._k.y * 1.1 + insp * 0.7 + sp * 0.36,
-      REST_ROT.z + (ADS_ROT.z - REST_ROT.z) * ads + this._sway.x * 0.6 + insp * -0.12 + tilt - sp * 0.08,
+      REST_ROT.z + (ADS_ROT.z - REST_ROT.z) * ads + this._sway.x * 0.6 + insp * -0.12 + tilt - sp * 0.08 + this._k.r * 1.1,
     );
     this._root.rotation.copy(rot);
   }
@@ -967,6 +1066,7 @@ export class WeaponSystem {
     if (this._hud) this._hud.remove();
     if (this._scopeEl) this._scopeEl.remove();
     if (this._mats) for (const m of this._mats) m.dispose();
+    if (this._flashTex) for (const t of this._flashTex) t.dispose();
     this.viewScene.remove(this._root);
     for (const l of this._lights || []) this.viewScene.remove(l);
   }

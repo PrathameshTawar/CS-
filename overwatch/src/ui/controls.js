@@ -1,13 +1,15 @@
 // ui/controls.js — the controls card: shown once, the first time someone
 // plays (remembered in localStorage), and on demand from the menus.
 
+import { lockPointer } from '../core/input.js';
+
 const SEEN_KEY = 'ow_controls_seen';
 
 const KEYS = [
   ['W A S D', 'Move'],
   ['Mouse', 'Aim'],
   ['Left click', 'Shoot'],
-  ['Right click', 'Aim down sights / scope'],
+  ['Right click', 'Aim / scope on, click again for off'],
   ['Shift', 'Sprint'],
   ['C or Ctrl', 'Crouch'],
   ['Space', 'Jump'],
@@ -59,7 +61,7 @@ export function showControls({ play = false, canvas = null } = {}) {
       el.remove();
       document.removeEventListener('keydown', onKey, true);
       // the click is a user gesture: it may take the mouse straight away
-      if (play && canvas && document.pointerLockElement !== canvas) canvas.requestPointerLock();
+      if (play && canvas && document.pointerLockElement !== canvas) lockPointer(canvas);
       resolve();
     };
     const onKey = (e) => {

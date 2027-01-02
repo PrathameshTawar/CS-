@@ -64,8 +64,10 @@ export class BombSystem {
     this._led = new THREE.Mesh(new THREE.SphereGeometry(0.018, 8, 6), new THREE.MeshBasicMaterial({ color: 0xff2a1a }));
     this._led.position.set(0.11, 0.13, 0.05);
     this._ledLight = new THREE.PointLight(0xff3020, 0, 3, 2);
-    this._ledLight.position.copy(this._led.position);
-    g.add(body, panel, this._led, this._ledLight);
+    g.add(body, panel, this._led);
+    // not in the group: a hidden light changes the light count, which
+    // recompiles every lit material (a freeze at each plant or drop)
+    this.ctx.scene.add(this._ledLight);
     g.visible = false;
     this.ctx.scene.add(g);
     this._model = g;
@@ -101,7 +103,10 @@ export class BombSystem {
     // the bomb, where it lies
     const shown = state === BOMB_DROPPED || state === BOMB_PLANTED;
     this._model.visible = shown;
-    if (shown) this._model.position.set(bomb[1], bomb[2], bomb[3]);
+    if (shown) {
+      this._model.position.set(bomb[1], bomb[2], bomb[3]);
+      this._ledLight.position.copy(this._led.position).add(this._model.position);
+    }
 
     // beeping and the blinking LED, faster as the timer runs out
     const left = state === BOMB_PLANTED ? this._secondsLeft(ctx, net) : 0;
@@ -113,7 +118,7 @@ export class BombSystem {
     }
     this._blink = Math.max(0, (this._blink || 0) - dt);
     this._led.material.color.setHex(this._blink > 0 || state !== BOMB_PLANTED ? 0xff2a1a : 0x401010);
-    this._ledLight.intensity = this._blink > 0 ? 2.5 : 0;
+    this._ledLight.intensity = shown && this._blink > 0 ? 2.5 : 0;
 
     // our own plant/defuse progress, and what we can do here
     const using = active && (net.useKind === USE_PLANT || net.useKind === USE_DEFUSE);
@@ -160,17 +165,17 @@ export class BombSystem {
     const b = net && net.bomb;
     if (!b) return;
     const at = new THREE.Vector3(b[1], b[2] + 1, b[3]);
-    const light = new THREE.PointLight(0xffb060, 400, 60, 2);
-    light.position.copy(at);
+    this.ctx.get('render').blast(at, 0xffb060, 400, 60, 1.2);
     const sphere = new THREE.Mesh(
       new THREE.SphereGeometry(1, 24, 16),
       new THREE.MeshBasicMaterial({ color: 0xffa040, transparent: true, opacity: 0.9, depthWrite: false }),
     );
     sphere.position.copy(at);
-    this.ctx.scene.add(light, sphere);
+    this.ctx.scene.add(sphere);
     if (this._boom) this._clearBoom();
-    this._boom = { t: 0, light, sphere };
+    this._boom = { t: 0, sphere };
     this._model.visible = false;
+    this._ledLight.intensity = 0;
     const d = this.player.pos.distanceTo(at);
     this.player.addShake(Math.max(0, 1.5 * (1 - d / (BOMB_RADIUS * 3))));
   }
@@ -182,13 +187,12 @@ export class BombSystem {
     const k = Math.min(1, boom.t / 1.2);
     boom.sphere.scale.setScalar(1 + k * BOMB_RADIUS * 0.8);
     boom.sphere.material.opacity = 0.9 * (1 - k);
-    boom.light.intensity = 400 * (1 - k);
     if (k >= 1) this._clearBoom();
   }
 
   _clearBoom() {
-    const { light, sphere } = this._boom;
-    this.ctx.scene.remove(light, sphere);
+    const { sphere } = this._boom;
+    this.ctx.scene.remove(sphere);
     sphere.geometry.dispose();
     sphere.material.dispose();
     this._boom = null;
@@ -340,7 +344,7 @@ export class BombSystem {
     if (this._subs) for (const off of this._subs) off();
     if (this._boom) this._clearBoom();
     if (this._model) {
-      this.ctx.scene.remove(this._model);
+      this.ctx.scene.remove(this._model, this._ledLight);
       this._model.traverse((o) => {
         if (o.geometry) o.geometry.dispose();
         if (o.material) o.material.dispose();

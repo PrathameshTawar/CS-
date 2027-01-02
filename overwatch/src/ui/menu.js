@@ -10,6 +10,7 @@
 //    - Options: "Resume Game" (closes menu, re-locks pointer) and "Exit Match" (quits to Start Menu).
 
 import { defaultServerUrl } from '../core/config.js';
+import { lockPointer } from '../core/input.js';
 import { SettingsPanel } from './settings.js';
 import { controlsSeen, showControls } from './controls.js';
 import { BASE_SENSITIVITY, SETTINGS_RANGES, loadSettings, saveSettings } from '../core/settings.js';
@@ -824,7 +825,7 @@ export class MenuManager {
   // and re-take the lock, which used to look like "ESC" and reopen the menu.
   resume() {
     this.hidePauseMenu();
-    if (document.pointerLockElement !== this.ctx.canvas) this.ctx.canvas.requestPointerLock();
+    if (document.pointerLockElement !== this.ctx.canvas) lockPointer(this.ctx.canvas);
   }
 
   deploySinglePlayer() {
@@ -847,7 +848,7 @@ export class MenuManager {
         this.showControls(true); // the first game ever: controls first, as after a reload
         return;
       }
-      setTimeout(() => this.ctx.canvas.requestPointerLock(), 100);
+      setTimeout(() => lockPointer(this.ctx.canvas), 100);
       return;
     }
 

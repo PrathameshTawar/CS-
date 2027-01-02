@@ -34,7 +34,7 @@ needs a reload (the panel offers one). URL parameters such as `?sens=`,
 `?fov=` and `?q=` still override them.
 
 Weapons: Pistol (free, everyone has one), Heavy Pistol ($700), SMG ($1,250),
-Assault Rifle ($2,700) and Sniper Rifle ($4,750, right-click to scope). In
+Assault Rifle ($2,700) and Sniper Rifle ($4,750, right-click toggles the scope). In
 single player everything in the buy menu is free.
 
 URL options: `?q=low|medium|high|ultra` (quality), `?time=day|golden|dusk|night`,

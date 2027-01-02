@@ -41,7 +41,15 @@ export class AudioSystem {
       this.ac = new AC();
       this.master = this.ac.createGain();
       this.master.gain.value = this.ctx.config.volume ?? 0.8;
-      this.master.connect(this.ac.destination);
+      // gentle bus compression keeps the added sub-bass thump from clipping
+      const comp = this.ac.createDynamicsCompressor();
+      comp.threshold.value = -14;
+      comp.knee.value = 18;
+      comp.ratio.value = 5;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.18;
+      this._comp = comp;
+      this.master.connect(comp).connect(this.ac.destination);
       // 1-second shared white-noise buffer
       const len = this.ac.sampleRate;
       const buf = this.ac.createBuffer(1, len, this.ac.sampleRate);
@@ -104,21 +112,32 @@ export class AudioSystem {
     return { gain, pan };
   }
 
-  _tone(freq, dur, type = 'sine', vol = 0.3, when = 0) {
+  _connectOut(node, pan) {
+    if (pan) {
+      const p = this.ac.createStereoPanner();
+      p.pan.value = pan;
+      node.connect(p).connect(this.master);
+    } else {
+      node.connect(this.master);
+    }
+  }
+
+  _tone(freq, dur, type = 'sine', vol = 0.3, when = 0, pan = 0) {
     if (!this.ac) return;
     const t = this.ac.currentTime + when;
     const o = this.ac.createOscillator();
     const g = this.ac.createGain();
     o.type = type;
     o.frequency.setValueAtTime(freq, t);
-    g.gain.setValueAtTime(vol, t);
+    g.gain.setValueAtTime(Math.max(0.0002, vol), t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g).connect(this.master);
+    o.connect(g);
+    this._connectOut(g, pan);
     o.start(t);
     o.stop(t + dur + 0.02);
   }
 
-  _sweepTone(freqStart, freqEnd, dur, type = 'sine', vol = 0.3, when = 0) {
+  _sweepTone(freqStart, freqEnd, dur, type = 'sine', vol = 0.3, when = 0, pan = 0) {
     if (!this.ac) return;
     const t = this.ac.currentTime + when;
     const o = this.ac.createOscillator();
@@ -126,11 +145,35 @@ export class AudioSystem {
     o.type = type;
     o.frequency.setValueAtTime(freqStart, t);
     o.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), t + dur);
-    g.gain.setValueAtTime(vol, t);
+    g.gain.setValueAtTime(Math.max(0.0002, vol), t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g).connect(this.master);
+    o.connect(g);
+    this._connectOut(g, pan);
     o.start(t);
     o.stop(t + dur + 0.02);
+  }
+
+  // Filtered noise burst with an optional filter sweep (lowpass boom, highpass
+  // crack, bandpass metallic clack). All scheduled ahead of time.
+  _burst(dur, vol, type, freqStart, freqEnd = 0, q = 1, when = 0, pan = 0) {
+    if (!this.ac || !this._noiseBuf) return;
+    const t = this.ac.currentTime + when;
+    const src = this.ac.createBufferSource();
+    src.buffer = this._noiseBuf;
+    src.loop = true;
+    const f = this.ac.createBiquadFilter();
+    f.type = type;
+    f.Q.value = q;
+    f.frequency.setValueAtTime(Math.max(20, freqStart), t);
+    if (freqEnd) f.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), t + dur);
+    const g = this.ac.createGain();
+    g.gain.setValueAtTime(Math.max(0.0002, vol), t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(f).connect(g);
+    this._connectOut(g, pan);
+    const offset = (this._noiseSeq++ * 0.137) % 0.5;
+    src.start(t, offset);
+    src.stop(t + dur + 0.02);
   }
 
   _noise(dur, vol = 0.3, filterFreq = 1200, q = 1, when = 0, pan = 0) {
@@ -171,14 +214,48 @@ export class AudioSystem {
     if (!this.ac) return;
     const s = this._spatial(origin || this.ctx.camera.getWorldPosition(new THREE.Vector3()));
     // close/self shot is loud and centered; distant shots are panned + faint
-    const dist = origin ? this._spatial(origin).gain : 1;
+    const dist = origin ? s.gain : 1;
     // each weapon's voice: length, body pitch and loudness relative to the rifle
     const v = GUN_VOICES[weapon] || GUN_VOICES.rifle;
-    const vol = Math.max(0.35, dist) * v.vol;
-    this._noise(0.09 * v.len, vol * 0.5, 900 * v.pitch, 0.8, 0, s.pan);
-    this._tone(110 * v.pitch, 0.12 * v.len, 'sine', vol * 0.4);
-    this._noise(0.03 * v.len, vol * 0.3, 3200 * v.pitch, 2, 0, s.pan);
-    this._tone(180 * v.pitch, 0.06 * v.len, 'triangle', vol * 0.2);
+    const vol = Math.max(0.3, dist) * v.vol;
+    const pan = s.pan;
+
+    // transient crack + shaped body boom
+    this._noise(0.035 * v.len, vol * 0.55, 3200 * v.pitch, 2.2, 0, pan);
+    this._burst(0.085 * v.len, vol * 0.55, 'lowpass', 1500 * v.pitch, 180 * v.pitch, 0.7, 0, pan);
+    this._noise(0.09 * v.len, vol * 0.4, 900 * v.pitch, 0.8, 0, pan);
+    this._tone(110 * v.pitch, 0.12 * v.len, 'sine', vol * 0.4, 0, pan);
+    this._tone(180 * v.pitch, 0.06 * v.len, 'triangle', vol * 0.2, 0, pan);
+
+    // sub-bass thump: deep sine + triangle drop under the report
+    if (v.sub) {
+      const subDur = 0.26 + 0.2 * v.sub;
+      this._sweepTone(96 * v.pitch, 36, subDur, 'sine', vol * (0.35 + 0.55 * v.sub), 0, pan);
+      this._sweepTone(54 * v.pitch, 26, subDur * 1.25, 'triangle', vol * 0.28 * v.sub, 0, pan);
+      this._burst(subDur * 0.8, vol * 0.42 * v.sub, 'lowpass', 420 * v.pitch, 70, 0.9, 0, pan);
+    }
+
+    // mechanical bolt / slide tail
+    if (weapon === 'heavy') {
+      // big slide slams back, then snaps forward
+      this._burst(0.032, vol * 0.26, 'bandpass', 2900, 1300, 4, 0.055, pan);
+      this._tone(1350, 0.035, 'triangle', vol * 0.13, 0.055, pan);
+      this._burst(0.04, vol * 0.2, 'bandpass', 2100, 900, 3.4, 0.115, pan);
+      this._tone(760, 0.045, 'square', vol * 0.085, 0.115, pan);
+      this._noise(0.02, vol * 0.12, 5200, 3, 0.145, pan);
+    } else if (weapon === 'sniper') {
+      // bolt-action cycle: lift, pull back, slam forward, metallic ring
+      this._burst(0.045, vol * 0.24, 'bandpass', 2300, 1100, 4.5, 0.12, pan);
+      this._tone(1100, 0.05, 'triangle', vol * 0.11, 0.12, pan);
+      this._burst(0.05, vol * 0.2, 'bandpass', 1500, 700, 3.2, 0.22, pan);
+      this._tone(420, 0.07, 'square', vol * 0.08, 0.22, pan);
+      this._burst(0.04, vol * 0.26, 'bandpass', 2600, 1000, 4, 0.33, pan);
+      this._tone(1450, 0.05, 'triangle', vol * 0.12, 0.33, pan);
+      this._noise(0.09, vol * 0.1, 3600, 5, 0.37, pan);
+    } else if (v.bolt) {
+      this._burst(0.03, vol * 0.18, 'bandpass', 2500, 1200, 3.5, v.bolt, pan);
+      this._tone(1200 * v.pitch, 0.03, 'triangle', vol * 0.08, v.bolt, pan);
+    }
   }
 
   bombBeep(position, urgent) {
@@ -296,9 +373,9 @@ export class AudioSystem {
 }
 
 const GUN_VOICES = {
-  pistol: { len: 0.7, pitch: 1.35, vol: 0.75 },
-  heavy: { len: 1.1, pitch: 0.85, vol: 1.15 },
-  smg: { len: 0.75, pitch: 1.2, vol: 0.8 },
-  rifle: { len: 1, pitch: 1, vol: 1 },
-  sniper: { len: 1.8, pitch: 0.7, vol: 1.4 },
+  pistol: { len: 0.7, pitch: 1.35, vol: 0.75, sub: 0.18, bolt: 0.05 },
+  heavy: { len: 1.1, pitch: 0.85, vol: 1.15, sub: 1.0, bolt: 0.06 },
+  smg: { len: 0.75, pitch: 1.2, vol: 0.8, sub: 0.12, bolt: 0.03 },
+  rifle: { len: 1, pitch: 1, vol: 1, sub: 0.38, bolt: 0.035 },
+  sniper: { len: 1.8, pitch: 0.7, vol: 1.4, sub: 1.3, bolt: 0.12 },
 };

@@ -79,14 +79,15 @@ export const QUALITY_PRESETS = {
   },
 };
 
+// Auto stops at medium: nothing here can see the GPU, and many cores or much
+// memory say nothing about how fast it fills pixels. High and ultra are one
+// click away in Settings.
 function pickPreset() {
   const w = Math.min(innerWidth, innerHeight);
   const cores = navigator.hardwareConcurrency || 4;
   const mem = navigator.deviceMemory || 4;
   if (w <= 800 || cores <= 2 || mem <= 2) return 'low';
-  if (cores <= 4 || mem <= 4) return 'medium';
-  if (cores >= 12 && mem >= 16) return 'ultra';
-  return 'high';
+  return 'medium';
 }
 
 export function resolveConfig() {
@@ -101,6 +102,8 @@ export function resolveConfig() {
   return {
     q: QUALITY_PRESETS[quality],
     quality,
+    // nobody picked a quality: the renderer may lower resolution to keep up
+    autoQuality: !QUALITY_PRESETS[q] && !settings.quality,
     seed: seed >>> 0,
     timeOfDay: ['day', 'golden', 'dusk', 'night'].includes(timeOfDay) ? timeOfDay : 'golden',
     // Deterministic camera rig: `?shot=<name>` parks the camera at a fixed pose

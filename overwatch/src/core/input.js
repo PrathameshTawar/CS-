@@ -31,6 +31,17 @@ const KEYMAP = {
   buy: ['KeyB'],
 };
 
+// Takes the mouse with raw input (no OS pointer acceleration, so the same hand
+// movement always turns the same angle) where the browser offers it.
+export function lockPointer(canvas) {
+  const request = canvas.requestPointerLock({ unadjustedMovement: true });
+  if (request?.catch) {
+    request.catch((err) => {
+      if (err.name === 'NotSupportedError') canvas.requestPointerLock();
+    });
+  }
+}
+
 export function createInput(ctx) {
   const keysDown = new Set();
   const actions = new Set();
@@ -92,13 +103,12 @@ export function createInput(ctx) {
       buttons.fire = true;
       buttons.firePressed = true;
     } else if (e.button === 2) {
-      buttons.ads = true;
+      buttons.ads = !buttons.ads; // aim / scope: one click opens, the next closes
       buttons.adsPressed = true;
     }
   };
   const onMouseUp = (e) => {
     if (e.button === 0) buttons.fire = false;
-    else if (e.button === 2) buttons.ads = false;
   };
   const onWheel = (e) => {
     if (locked && e.deltaY !== 0) wheel += Math.sign(e.deltaY);
@@ -106,10 +116,11 @@ export function createInput(ctx) {
   const onContextMenu = (e) => e.preventDefault();
   const onLockChange = () => {
     locked = document.pointerLockElement === canvas;
+    if (!locked) buttons.fire = buttons.ads = false; // menu or Esc: let go
   };
 
   function lock() {
-    if (!locked) canvas.requestPointerLock();
+    if (!locked) lockPointer(canvas);
   }
   function unlock() {
     if (locked) document.exitPointerLock();
@@ -151,6 +162,9 @@ export function createInput(ctx) {
     },
     adsPressed() {
       return buttons.adsPressed;
+    },
+    clearAds() {
+      buttons.ads = false;
     },
     wheel() {
       return wheel;

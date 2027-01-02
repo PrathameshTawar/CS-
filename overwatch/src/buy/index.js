@@ -12,6 +12,7 @@
 import { BUY_FREE, BUY_SELL_PRIMARY, BUY_SELL_SECONDARY, MODE_BOMB, TICK_RATE } from '../../shared/protocol.js';
 import { EQUIPMENT, MAX_ARMOR, PRIMARY, SECONDARY, WEAPONS } from '../../shared/weapons.js';
 import { GRENADES } from '../../shared/grenades.js';
+import { lockPointer } from '../core/input.js';
 
 // menu rows, in key order; gear (armour, the defuse kit) only online
 const ITEMS = [
@@ -146,7 +147,7 @@ export class BuySystem {
     if (!this.open) return;
     this.open = false;
     this._panel.style.display = 'none';
-    if (relock && document.pointerLockElement !== this.ctx.canvas) this.ctx.canvas.requestPointerLock();
+    if (relock && document.pointerLockElement !== this.ctx.canvas) lockPointer(this.ctx.canvas);
   }
 
   _choose(id, sell) {

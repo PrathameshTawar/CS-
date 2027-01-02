@@ -68,6 +68,7 @@ export class TouchControls {
     const adsDesc = Object.getOwnPropertyDescriptor(inp, 'ads');
     const origFirePressed = inp.firePressed.bind(inp);
     const origAdsPressed = inp.adsPressed.bind(inp);
+    const origClearAds = inp.clearAds.bind(inp);
     const origConsumeAim = inp.consumeAim.bind(inp);
     const origEndFrame = inp.endFrame.bind(inp);
 
@@ -76,6 +77,7 @@ export class TouchControls {
       adsDesc,
       firePressed: inp.firePressed,
       adsPressed: inp.adsPressed,
+      clearAds: inp.clearAds,
       consumeAim: inp.consumeAim,
       endFrame: inp.endFrame,
     };
@@ -94,6 +96,11 @@ export class TouchControls {
 
     inp.firePressed = () => origFirePressed() || this._touchButtons.firePressed;
     inp.adsPressed = () => origAdsPressed() || this._touchButtons.adsPressed;
+    inp.clearAds = () => {
+      origClearAds(); // the on-screen ADS toggle lets go with the mouse one
+      this._touchButtons.ads = false;
+      this._adsBtn?.classList.remove('active');
+    };
 
     inp.consumeAim = () => {
       const out = origConsumeAim();
@@ -120,6 +127,7 @@ export class TouchControls {
     if (orig.adsDesc) Object.defineProperty(inp, 'ads', orig.adsDesc);
     inp.firePressed = orig.firePressed;
     inp.adsPressed = orig.adsPressed;
+    inp.clearAds = orig.clearAds;
     inp.consumeAim = orig.consumeAim;
     inp.endFrame = orig.endFrame;
     this._origInput = null;

@@ -66,6 +66,9 @@ export class PlayerSystem {
     this.vy = 0;
     this.eye = EYE_STAND;
     this.camera.position.set(this.pos.x, this.pos.y + this.eye, this.pos.z);
+    // where the body was one fixed step ago, for drawing in between
+    this._prevPos = new THREE.Vector3().copy(this.pos);
+    this._prevEye = this.eye;
 
     // health + damage (enemy rounds arrive via damage:dealt with target
     // 'player'; the damage is applied HERE, by the target's own listener)
@@ -94,6 +97,8 @@ export class PlayerSystem {
   }
 
   fixedUpdate(h, ctx) {
+    this._prevPos.copy(this.pos);
+    this._prevEye = this.eye;
     // shot mode: the shotrig owns the camera; no physics (capture determinism)
     if (ctx.config.shot) return;
     // dead or frozen online: the server doesn't move us, so neither does prediction
@@ -213,24 +218,27 @@ export class PlayerSystem {
     this._recoilPitch *= decay;
     this._recoilYaw *= decay;
 
-    // second-order spring camera kick (snappy impulse, smooth return)
-    const kKick = 190;
-    const cKick = 20;
-    this._kickVPitch += (-kKick * this._kickPitch - cKick * this._kickVPitch) * dt;
-    this._kickPitch += this._kickVPitch * dt;
-    this._kickVYaw += (-kKick * this._kickYaw - cKick * this._kickVYaw) * dt;
-    this._kickYaw += this._kickVYaw * dt;
-    this._kickVRoll += (-kKick * this._kickRoll - cKick * this._kickVRoll) * dt;
-    this._kickRoll += this._kickVRoll * dt;
-
     this._shake = Math.max(0, this._shake - dt * 2.4);
     this._shakeTime += dt;
 
-    // dynamic FOV punch spring
+    // second-order springs: camera kick (snappy impulse, smooth return) and
+    // dynamic FOV punch. Stepped at 1/60 s at most: in one long step (a slow
+    // frame) they gain energy each time and throw the view around.
+    const kKick = 190;
+    const cKick = 20;
     const kFov = 140;
     const cFov = 16;
-    this._fovPunchVel += (-kFov * this._fovPunch - cFov * this._fovPunchVel) * dt;
-    this._fovPunch += this._fovPunchVel * dt;
+    for (let left = dt; left > 1e-6; left -= 1 / 60) {
+      const h = Math.min(left, 1 / 60);
+      this._kickVPitch += (-kKick * this._kickPitch - cKick * this._kickVPitch) * h;
+      this._kickPitch += this._kickVPitch * h;
+      this._kickVYaw += (-kKick * this._kickYaw - cKick * this._kickVYaw) * h;
+      this._kickYaw += this._kickVYaw * h;
+      this._kickVRoll += (-kKick * this._kickRoll - cKick * this._kickVRoll) * h;
+      this._kickRoll += this._kickVRoll * h;
+      this._fovPunchVel += (-kFov * this._fovPunch - cFov * this._fovPunchVel) * h;
+      this._fovPunch += this._fovPunchVel * h;
+    }
     // landing dip: a stiff, damped spring pulled back to 0
     this._dipV -= (this._dip * 140 + this._dipV * 18) * Math.min(dt, 0.05);
     this._dip = Math.max(0, this._dip + this._dipV * Math.min(dt, 0.05));
@@ -265,10 +273,15 @@ export class PlayerSystem {
 
     // lean lateral offset + bob
     this._right.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
+    // The body moves in 120 Hz steps and the screen does not (1, 2 or no steps
+    // land in a frame), so draw between the last two steps or movement judders.
+    const snap = this._prevPos.distanceToSquared(this.pos) > 1; // respawn, teleport
+    const a = snap ? 1 : ctx.time?.state.alpha ?? 1; // tests pass no clock
+    const prev = this._prevPos;
     this.camera.position.set(
-      this.pos.x + this._right.x * this.lean * 0.11 + bobX,
-      this.pos.y + this.eye + bobY - this._dip,
-      this.pos.z + this._right.z * this.lean * 0.11,
+      prev.x + (this.pos.x - prev.x) * a + this._right.x * this.lean * 0.11 + bobX,
+      prev.y + (this.pos.y - prev.y) * a + this._prevEye + (this.eye - this._prevEye) * a + bobY - this._dip,
+      prev.z + (this.pos.z - prev.z) * a + this._right.z * this.lean * 0.11,
     );
 
     // FOV: base + sprint kick + dynamic punch, minus ADS zoom (weapons drive ads)

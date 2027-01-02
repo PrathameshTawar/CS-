@@ -5,6 +5,31 @@
 
 import * as THREE from 'three';
 
+// Time-of-day looks for gunfire effects: flash light/color, hot brass emissive,
+// muzzle smoke tint and shell-ejection spark/smoke palette.
+const TOD_LOOK = {
+  day: {
+    light: 0xffb366, lightIntensity: 22, flash: 0xffe0a8, flashScale: 1.0,
+    smoke: [0.45, 0.43, 0.4], spark: [1, 0.68, 0.3], smokeCount: 3,
+    emissive: 0x000000, emissiveIntensity: 0,
+  },
+  golden: {
+    light: 0xffb45c, lightIntensity: 34, flash: 0xffd28a, flashScale: 1.15,
+    smoke: [0.58, 0.47, 0.36], spark: [1, 0.74, 0.34], smokeCount: 3,
+    emissive: 0x241204, emissiveIntensity: 0.4,
+  },
+  dusk: {
+    light: 0xff9a4a, lightIntensity: 58, flash: 0xffc070, flashScale: 1.3,
+    smoke: [0.42, 0.34, 0.32], spark: [1, 0.62, 0.26], smokeCount: 3,
+    emissive: 0x381c06, emissiveIntensity: 0.9,
+  },
+  night: {
+    light: 0xff8a32, lightIntensity: 96, flash: 0xffa348, flashScale: 1.5,
+    smoke: [0.26, 0.24, 0.26], spark: [1, 0.58, 0.2], smokeCount: 4,
+    emissive: 0x4a2a08, emissiveIntensity: 1.5,
+  },
+};
+
 function makeGlowTexture() {
   const c = document.createElement('canvas');
   c.width = c.height = 64;
@@ -141,6 +166,7 @@ export class FxSystem {
     this._subs = [];
     const q = ctx.config.q;
     const glow = makeGlowTexture();
+    this._glowTex = glow;
 
     this._sparks = new ParticlePool(Math.min(q.particleBudget, 4096), {
       size: 0.1,
@@ -212,8 +238,9 @@ export class FxSystem {
     }
     this._tHead = 0;
 
-    // shell casings: small brass boxes with gravity + spin
-    const shellGeo = new THREE.BoxGeometry(0.008, 0.008, 0.02);
+    // shell casings: small brass cylinders with gravity + spin
+    const shellGeo = new THREE.CylinderGeometry(0.0055, 0.0055, 0.022, 8);
+    this._shellGeo = shellGeo;
     this._shells = [];
     for (let i = 0; i < 16; i++) {
       const mat = new THREE.MeshStandardMaterial({
@@ -263,14 +290,30 @@ export class FxSystem {
     this._tmp = new THREE.Vector3();
     this._sx = new THREE.Vector3();
 
-    // preallocated world-space muzzle flash light (time-of-day aware)
+    // preallocated world-space muzzle flash light + additive flash sprites
     const tod = ctx.config.timeOfDay;
-    const muzzleColor = tod === 'night' ? 0xff9a3c : tod === 'golden' ? 0xffc06b : 0xffb366;
-    const muzzleRange = tod === 'night' ? 12 : 8;
-    this._muzzleLight = new THREE.PointLight(muzzleColor, 0, muzzleRange, 2);
+    const look = TOD_LOOK[tod] || TOD_LOOK.golden;
+    this._muzzleLight = new THREE.PointLight(look.light, 0, tod === 'night' ? 14 : 9, 2);
     this.scene.add(this._muzzleLight);
     this._muzzleLightT = 0;
-    this._muzzleLightMax = 0.06;
+    this._muzzleLightMax = 0.075;
+
+    this._flashPool = [];
+    for (let i = 0; i < 16; i++) {
+      const mat = new THREE.SpriteMaterial({
+        map: glow,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        transparent: true,
+        opacity: 0,
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.visible = false;
+      sprite.renderOrder = 13;
+      this.scene.add(sprite);
+      this._flashPool.push({ sprite, mat, life: 0, maxLife: 0.055, scale: 0.3, active: false });
+    }
+    this._flashHead = 0;
 
     // event wiring
     const e = ctx.events;
@@ -381,48 +424,62 @@ export class FxSystem {
 
   _onShell(p) {
     const tod = (p && p.timeOfDay) || this.ctx.config.timeOfDay;
-    const isNight = tod === 'night';
-    const isGolden = tod === 'golden';
+    const look = TOD_LOOK[tod] || TOD_LOOK.golden;
     const s = this._shells[this._shHead];
     this._shHead = (this._shHead + 1) % this._shells.length;
+    const weapon = p.weapon || 'rifle';
+    const scale = weapon === 'sniper' ? 1.9 : weapon === 'heavy' ? 1.4 : weapon === 'smg' ? 0.85 : weapon === 'pistol' ? 0.9 : 1.0;
     s.mesh.position.set(p.position.x, p.position.y, p.position.z);
+    s.mesh.scale.setScalar(scale);
     s.vx = p.velocity.x;
     s.vy = p.velocity.y;
     s.vz = p.velocity.z;
-    s.rx = (this.rng.nextFloat() - 0.5) * 14;
-    s.rz = (this.rng.nextFloat() - 0.5) * 14;
+    s.rx = (this.rng.nextFloat() - 0.5) * 20;
+    s.rz = (this.rng.nextFloat() - 0.5) * 20;
     s.life = 1.2;
     s.active = true;
     s.mesh.visible = true;
     s.mat.opacity = 1;
-    s.mat.color.setHex(isGolden ? 0xe8b24e : isNight ? 0xd8a24a : 0xd8a24a);
-    s.mat.emissive.setHex(isNight ? 0x3b2106 : isGolden ? 0x1a0e02 : 0x000000);
-    s.mat.emissiveIntensity = isNight ? 0.85 : isGolden ? 0.35 : 0;
+    s.mat.color.setHex(tod === 'golden' ? 0xe8b24e : 0xd8a24a);
+    s.mat.emissive.setHex(look.emissive);
+    s.mat.emissiveIntensity = look.emissiveIntensity;
 
-    // shell-ejection port particles matched to time-of-day lighting
+    // shell-ejection port particles matched to time-of-day lighting: a hot
+    // spark puff, a short powder wisp and (at night/golden) an ember glow.
     const rng = this.rng;
-    for (let i = 0; i < 3; i++) {
+    const sparkN = weapon === 'sniper' ? 6 : weapon === 'heavy' ? 5 : 4;
+    for (let i = 0; i < sparkN; i++) {
       this._sparks.spawn(
         p.position.x, p.position.y, p.position.z,
-        p.velocity.x * (0.4 + rng.nextFloat() * 0.4) + (rng.nextFloat() - 0.5) * 0.4,
-        p.velocity.y * 0.35 + rng.nextFloat() * 0.3,
-        p.velocity.z * (0.4 + rng.nextFloat() * 0.4) + (rng.nextFloat() - 0.5) * 0.4,
-        0.12 + rng.nextFloat() * 0.1,
-        isNight ? 1.0 : 0.95,
-        isNight ? 0.55 : isGolden ? 0.72 : 0.65,
-        isNight ? 0.18 : isGolden ? 0.28 : 0.25,
+        p.velocity.x * (0.4 + rng.nextFloat() * 0.6) + (rng.nextFloat() - 0.5) * 0.5,
+        p.velocity.y * 0.35 + rng.nextFloat() * 0.35,
+        p.velocity.z * (0.4 + rng.nextFloat() * 0.6) + (rng.nextFloat() - 0.5) * 0.5,
+        0.13 + rng.nextFloat() * 0.13,
+        look.spark[0],
+        look.spark[1] + rng.nextFloat() * 0.12,
+        look.spark[2],
         4.5,
       );
     }
-    this._smoke.spawn(
-      p.position.x, p.position.y, p.position.z,
-      p.velocity.x * 0.2, 0.35 + rng.nextFloat() * 0.2, p.velocity.z * 0.2,
-      0.35 + rng.nextFloat() * 0.2,
-      isGolden ? 0.55 : isNight ? 0.24 : 0.42,
-      isGolden ? 0.46 : isNight ? 0.24 : 0.4,
-      isGolden ? 0.36 : isNight ? 0.28 : 0.38,
-      0.2,
-    );
+    for (let i = 0; i < 2; i++) {
+      this._smoke.spawn(
+        p.position.x, p.position.y, p.position.z,
+        p.velocity.x * 0.2 + (rng.nextFloat() - 0.5) * 0.2,
+        0.35 + rng.nextFloat() * 0.25,
+        p.velocity.z * 0.2 + (rng.nextFloat() - 0.5) * 0.2,
+        0.35 + rng.nextFloat() * 0.25,
+        look.smoke[0], look.smoke[1], look.smoke[2],
+        0.2,
+      );
+    }
+    // bright ember on the fresh casing: clearly visible in low light
+    if (tod !== 'day') {
+      this._sparks.spawn(
+        p.position.x, p.position.y, p.position.z,
+        p.velocity.x * 0.15, p.velocity.y * 0.2, p.velocity.z * 0.15,
+        0.2, look.spark[0], look.spark[1], look.spark[2], 1.2,
+      );
+    }
   }
 
   _onTracer(p) {
@@ -469,30 +526,57 @@ export class FxSystem {
   _onMuzzleSmoke(p) {
     if (!p || !p.origin) return;
     const tod = p.timeOfDay || this.ctx.config.timeOfDay;
-    const isNight = tod === 'night';
-    const isGolden = tod === 'golden';
-    const isSniper = p.weapon === 'sniper';
+    const look = TOD_LOOK[tod] || TOD_LOOK.golden;
+    const weapon = p.weapon || 'rifle';
+    const isSniper = weapon === 'sniper';
+    const weaponMult = isSniper ? 1.85 : weapon === 'heavy' ? 1.35 : weapon === 'pistol' ? 1.0 : 1.0;
+    const lightMult = isSniper ? 1.8 : weapon === 'heavy' ? 1.4 : 1.0;
 
     // world-space muzzle flash light pulse
     if (this._muzzleLight) {
       this._muzzleLight.position.set(p.origin.x, p.origin.y, p.origin.z);
-      this._muzzleLight.color.setHex(isNight ? 0xff9a3c : isGolden ? 0xffc06b : 0xffb366);
-      const baseIntensity = isNight ? 46 : isGolden ? 24 : 18;
-      this._muzzleLight.intensity = baseIntensity * (isSniper ? 1.5 : 1.0);
+      this._muzzleLight.color.setHex(look.light);
+      this._muzzleLight.intensity = look.lightIntensity * lightMult * (0.85 + this.rng.nextFloat() * 0.3);
       this._muzzleLightT = this._muzzleLightMax;
     }
 
+    // layered additive flash: a core sprite and a stretched star flare
     const rng = this.rng;
-    const n = isSniper ? 5 : 3;
+    for (let i = 0; i < 2; i++) {
+      const f = this._flashPool[this._flashHead];
+      this._flashHead = (this._flashHead + 1) % this._flashPool.length;
+      f.sprite.position.set(p.origin.x, p.origin.y, p.origin.z);
+      const size = (i === 0 ? 0.42 : 0.7) * weaponMult * look.flashScale;
+      f.sx = i === 0 ? size : size * (1.7 + rng.nextFloat() * 0.4);
+      f.sy = i === 0 ? size : size * (0.45 + rng.nextFloat() * 0.2);
+      f.sprite.scale.set(f.sx, f.sy, 1);
+      f.mat.color.setHex(look.flash);
+      f.mat.rotation = rng.nextFloat() * Math.PI * 2;
+      f.mat.opacity = i === 0 ? 1 : 0.85;
+      f.life = f.maxLife = i === 0 ? 0.05 : 0.065;
+      f.active = true;
+      f.sprite.visible = true;
+    }
+
+    const n = (isSniper ? 6 : 3) + look.smokeCount - 2;
     for (let i = 0; i < n; i++) {
       this._smoke.spawn(
         p.origin.x, p.origin.y, p.origin.z,
-        (rng.nextFloat() - 0.5) * 0.5, 0.5 + rng.nextFloat() * 0.4, (rng.nextFloat() - 0.5) * 0.5,
-        0.5 + rng.nextFloat() * 0.3,
-        isGolden ? 0.52 : isNight ? 0.25 : 0.42,
-        isGolden ? 0.44 : isNight ? 0.24 : 0.4,
-        isGolden ? 0.34 : isNight ? 0.26 : 0.38,
+        (rng.nextFloat() - 0.5) * 0.55, 0.5 + rng.nextFloat() * 0.45, (rng.nextFloat() - 0.5) * 0.55,
+        0.5 + rng.nextFloat() * 0.35,
+        look.smoke[0], look.smoke[1], look.smoke[2],
         0.6,
+      );
+    }
+    // muzzle embers flung forward from the barrel
+    const emberN = isSniper ? 5 : 2;
+    for (let i = 0; i < emberN; i++) {
+      this._sparks.spawn(
+        p.origin.x, p.origin.y, p.origin.z,
+        (rng.nextFloat() - 0.5) * 2.0, 0.6 + rng.nextFloat() * 1.2, (rng.nextFloat() - 0.5) * 2.0,
+        0.1 + rng.nextFloat() * 0.12,
+        look.spark[0], look.spark[1], look.spark[2],
+        3.5,
       );
     }
   }
@@ -592,6 +676,21 @@ export class FxSystem {
         this._muzzleLight.intensity *= Math.exp(-dt * 42);
       }
     }
+    // muzzle flash sprites: quick fade with a slight shrink
+    for (const f of this._flashPool) {
+      if (!f.active) continue;
+      f.life -= dt;
+      if (f.life <= 0) {
+        f.active = false;
+        f.sprite.visible = false;
+        f.mat.opacity = 0;
+        continue;
+      }
+      const k = f.life / f.maxLife;
+      f.mat.opacity = k * k;
+      const sc = 0.82 + 0.18 * k;
+      f.sprite.scale.set(f.sx * sc, f.sy * sc, 1);
+    }
     this._sparks.update(dt);
     this._dust.update(dt);
     this._smoke.update(dt);
@@ -673,6 +772,12 @@ export class FxSystem {
       this.scene.remove(s.mesh);
       s.mat.dispose();
     }
+    if (this._shellGeo) this._shellGeo.dispose();
+    for (const f of this._flashPool || []) {
+      this.scene.remove(f.sprite);
+      f.mat.dispose();
+    }
+    if (this._glowTex) this._glowTex.dispose();
     for (const d of this._decals) {
       this.scene.remove(d.mesh);
       d.mat.dispose();

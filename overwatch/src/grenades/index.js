@@ -41,7 +41,7 @@ export class GrenadeSystem {
     this._pending = new Map(); // online: seq -> type thrown, not yet confirmed
     this._flights = []; // { id, seq, type, flight, mesh }
     this._smokes = []; // { group, sprites, t }
-    this._booms = []; // { t, light, sphere }
+    this._booms = []; // HE fireballs: { t, sphere }
     this._blind = 0; // seconds of flash left
     this._blindMax = 0;
     this._lastThrow = -Infinity;
@@ -197,15 +197,14 @@ export class GrenadeSystem {
 
   _boom(pos) {
     const at = new THREE.Vector3(pos.x, pos.y + 0.3, pos.z);
-    const light = new THREE.PointLight(0xffa050, 150, 18, 2);
-    light.position.copy(at);
+    this.ctx.get('render').blast(at, 0xffa050, 150, 18, 0.35);
     const sphere = new THREE.Mesh(
       new THREE.SphereGeometry(1, 16, 12),
       new THREE.MeshBasicMaterial({ color: 0xffb060, transparent: true, opacity: 0.85, depthWrite: false }),
     );
     sphere.position.copy(at);
-    this.ctx.scene.add(light, sphere);
-    this._booms.push({ t: 0, light, sphere });
+    this.ctx.scene.add(sphere);
+    this._booms.push({ t: 0, sphere });
     const d = this.player.pos.distanceTo(at);
     this.player.addShake(Math.max(0, 1.1 * (1 - d / 20)));
   }
@@ -213,10 +212,7 @@ export class GrenadeSystem {
   _flash(pos) {
     // a bright pop for everyone
     const at = new THREE.Vector3(pos.x, pos.y + 0.1, pos.z);
-    const light = new THREE.PointLight(0xffffff, 300, 25, 2);
-    light.position.copy(at);
-    this.ctx.scene.add(light);
-    this._booms.push({ t: 0, light, sphere: null, life: 0.25 });
+    this.ctx.get('render').blast(at, 0xffffff, 300, 25, 0.25);
     // blinded if we can see it
     if (this.player.dead) return;
     const cam = this.ctx.camera;
@@ -277,23 +273,17 @@ export class GrenadeSystem {
       }
     }
 
-    // HE fireballs and flash pops
+    // HE fireballs (their light, and the flash pop, are render.blast)
     for (let i = this._booms.length - 1; i >= 0; i--) {
       const b = this._booms[i];
       b.t += dt;
-      const k = Math.min(1, b.t / (b.life || 0.5));
-      b.light.intensity *= Math.exp(-dt * 12);
-      if (b.sphere) {
-        b.sphere.scale.setScalar(0.5 + k * 3.5);
-        b.sphere.material.opacity = 0.85 * (1 - k);
-      }
+      const k = Math.min(1, b.t / 0.5);
+      b.sphere.scale.setScalar(0.5 + k * 3.5);
+      b.sphere.material.opacity = 0.85 * (1 - k);
       if (k >= 1) {
-        ctx.scene.remove(b.light);
-        if (b.sphere) {
-          ctx.scene.remove(b.sphere);
-          b.sphere.geometry.dispose();
-          b.sphere.material.dispose();
-        }
+        ctx.scene.remove(b.sphere);
+        b.sphere.geometry.dispose();
+        b.sphere.material.dispose();
         this._booms.splice(i, 1);
       }
     }

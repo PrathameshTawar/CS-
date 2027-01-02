@@ -50,8 +50,8 @@ export class UiSystem {
       'position:absolute;left:50%;top:50%;width:0;height:0;transform:translate(-50%,-50%);';
     const mk = (x, y, w, h, extra = '') => {
       const d = document.createElement('div');
-      d.style.cssText = `position:absolute;${x};${y};width:${w}px;height:${h}px;` +
-        'background:#e8eef5;box-shadow:0 0 1px rgba(0,0,0,.8);' + extra;
+      d.style.cssText = `position:absolute;${x};${y};width:${w};height:${h};` +
+        'background:#e8eef5;box-shadow:0 0 0 1px rgba(0,0,0,.75);' + extra;
       ch.appendChild(d);
       return d;
     };
@@ -232,16 +232,18 @@ export class UiSystem {
     this._hurtT -= dt;
     this._vignette.style.opacity = String(Math.max(0, Math.min(1, this._hurtT * 2)));
 
-    // crosshair: rest gap 9px, kick opens to ~22px, ADS pulls in
+    // crosshair: 5px from the centre at rest, opens while firing, pulls in on
+    // ADS. It stays up while aiming and scoped.
     this._crossKick = Math.max(0, this._crossKick - dt * 6);
     const ads = w ? w.ads : 0;
-    const gap = 9 + this._crossKick * 13 - ads * 6;
-    const off = (gap + 3).toFixed(1);
-    this._chTop.style.top = `-${off}px`;
-    this._chBot.style.top = '1px';
-    this._chL.style.left = `-${off}px`;
-    this._chR.style.left = '1px';
-    this._cross.style.opacity = String((w && w.scoped) || (p && p.dead) ? 0 : ads > 0.5 ? 0.25 : 1);
+    const gap = 5 + this._crossKick * 8 - ads * 3;
+    const out = `${-(gap + 7).toFixed(1)}px`; // 7px = tick length
+    const inn = `${gap.toFixed(1)}px`;
+    this._chTop.style.top = out;
+    this._chBot.style.top = inn;
+    this._chL.style.left = out;
+    this._chR.style.left = inn;
+    this._cross.style.opacity = p && p.dead ? '0' : '1';
     if (this.touch) this.touch.update(dt);
   }
 

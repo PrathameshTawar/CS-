@@ -130,6 +130,19 @@ export class RenderSystem {
       blending: THREE.NormalBlending,
     });
 
+    // Explosions share one light that is always in the scene, dark until used.
+    // Adding or removing a light changes the light count, which recompiles
+    // every lit material mid-match: a freeze on each grenade.
+    this._blast = new THREE.PointLight(0xffffff, 0, 20, 2);
+    this.ctx.scene.add(this._blast);
+    this._blastFx = null; // { intensity, life, t } while it is lit
+
+    // auto quality: a resolution multiplier that drops if frames stay slow
+    this._scale = 1;
+    this._frameMs = new Float32Array(90);
+    this._frameCount = 0;
+    this._lastRaw = 0;
+
     this._buildTargets(innerWidth, innerHeight);
     // Compile the post chain once, before the first visible frame.
     this._warmUp();
@@ -138,8 +151,8 @@ export class RenderSystem {
   _buildTargets(w, h) {
     const q = this.q;
     const dpr = Math.min(window.devicePixelRatio || 1, q.maxDPR);
-    const sw = Math.max(2, Math.floor(w * dpr * q.resolutionScale));
-    const sh = Math.max(2, Math.floor(h * dpr * q.resolutionScale));
+    const sw = Math.max(2, Math.floor(w * dpr * q.resolutionScale * this._scale));
+    const sh = Math.max(2, Math.floor(h * dpr * q.resolutionScale * this._scale));
     if (this.screenSize.width === sw && this.screenSize.height === sh && this.hdrRT) return;
 
     this._disposeTargets();
@@ -208,6 +221,44 @@ export class RenderSystem {
     return light;
   }
 
+  // Lights up an explosion at `at`, fading out over `life` seconds. A new one
+  // takes the light over.
+  blast(at, color, intensity, range, life) {
+    this._blast.position.copy(at);
+    this._blast.color.setHex(color);
+    this._blast.distance = range;
+    this._blast.intensity = intensity;
+    this._blastFx = { intensity, life, t: 0 };
+  }
+
+  _fadeBlast(dt) {
+    const fx = this._blastFx;
+    if (!fx) return;
+    fx.t += dt;
+    const left = Math.max(0, 1 - fx.t / fx.life);
+    this._blast.intensity = fx.intensity * left * left;
+    if (left === 0) this._blastFx = null;
+  }
+
+  // Auto quality only: when the middle frame of the last 90 took over 20 ms
+  // (under 50 fps), draw 15% fewer pixels each way, never below half the
+  // window's. It only steps down, so it cannot oscillate.
+  _adaptResolution() {
+    const now = this.ctx.time.state.raw;
+    const ms = (now - this._lastRaw) * 1000;
+    this._lastRaw = now;
+    if (!this.config.autoQuality || this.config.shot || now < 5) return; // boot is not typical
+    const dpr = Math.min(window.devicePixelRatio || 1, this.q.maxDPR);
+    const floor = 0.5 / (dpr * this.q.resolutionScale);
+    if (this._scale <= floor) return;
+    this._frameMs[this._frameCount++] = ms;
+    if (this._frameCount < this._frameMs.length) return;
+    this._frameCount = 0;
+    if (this._frameMs.sort()[this._frameMs.length >> 1] <= 20) return;
+    this._scale = Math.max(floor, this._scale * 0.85);
+    this._buildTargets(innerWidth, innerHeight);
+  }
+
   requestEnvMap() {
     return this._envMap;
   }
@@ -222,6 +273,8 @@ export class RenderSystem {
   update(dt, ctx) {
     this._collect();
     this._fadeLights();
+    this._fadeBlast(dt);
+    this._adaptResolution();
     this._render();
   }
 

@@ -34,6 +34,9 @@ export function createTime() {
       state._acc -= FIXED_STEP;
       steps++;
     }
+    // Too slow to keep up: drop what is left rather than replay it as a burst
+    // of 8 steps a frame (a fast-forward lurch after every hitch).
+    if (state._acc >= FIXED_STEP) state._acc %= FIXED_STEP;
     state.alpha = Math.min(state._acc / FIXED_STEP, 1);
     return steps;
   }
